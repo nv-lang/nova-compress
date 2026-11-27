@@ -41,6 +41,42 @@ fn round_trip() -> Result[(), CompressError] {
 }
 ```
 
+## OwnedDecode — decoding untrusted input in a guarded worker
+
+`decode_owned` (one-shot) and the incremental session API
+(`decode_begin` → `feed` → `finish`) run every codec in a SEPARATE worker
+process with mandatory limits, an absolute deadline and a cancel token:
+
+```nova
+consume cancel = DecodeCancel.new()!!
+consume s = decode_begin(worker, DecodeGzip,
+                         DecodeLimits { encoded: 1 << 20, output: 1 << 22, memory: 2 << 30 },
+                         DecodeDeadline.now().plus_millis(5000)!!, cancel)!!
+s.feed(chunk)!!            // the encoded cap is enforced IN the stream
+ro data = s.finish()!!     // definite outcome; never a partial success
+```
+
+Guarantees (all covered by the D338 scenarios, one-shot and session):
+truncated input is a definite failure; output/encoded caps refuse at cap+1
+during the stream; a compression bomb is a limit refusal with the worker
+killed and reaped; cancel and deadline are honored before every write and
+mid-flight (strictly `DecodeCancelled`/`DecodeTimedOut`); a scope exit
+without `finish` reaps the worker (no orphans); the worker executable is
+SHA-256-pinned and verified before every spawn (`DecodeIntegrity`).
+
+Honest limits — bytes vs CPU: `encoded`/`output` are BYTE caps enforced by
+the protocol. `memory` is a process cap with platform semantics: Windows
+job object caps COMMITTED memory exactly; Linux sets `RLIMIT_AS = memory +
+4 GiB` of VA headroom (nova_rt/libgc reserve virtual space far above heap),
+so the effective heap ceiling there is looser and oversubscription fails
+definitely (malloc failure / OOM), never as silent truncation. CPU time is
+bounded by the deadline, not by a separate rlimit: the guarded worker runs a
+compact fiber arena with `GC_NPROCS=1` so worker CPU ≈ wall time.
+
+The worker binary is built separately (`nova build src/worker/main.nv
+--mode release`), deployed at an immutable absolute path and passed in
+`DecodeWorker { executable, sha256, system_root }` — no ambient lookup.
+
 ## Layout
 
 ```
@@ -62,6 +98,9 @@ nova-compress/
     ├── gzip.nv / zlib.nv        pure-Nova framing (RFC 1952 / RFC 1950) over deflate/inflate
     ├── checksum.nv              CRC-32 / Adler-32
     ├── brotli.nv                brotli (RFC 7932) decode over the C shim
+    ├── owned_decode.nv          OwnedDecode: decode_owned + session API (guarded worker)
+    ├── decode_protocol.nv / decode_process_ffi.nv  worker wire protocol / process FFI
+    ├── worker/                  the guarded decode worker binary (own main)
     ├── *_test.nv                peer tests (same-module, positive)
     └── neg/                     EXPECT_COMPILE_ERROR fixtures (standalone CUs)
 ```
