@@ -383,7 +383,7 @@ fn d338_expect_begin_err(r Result[DecodeSession, OwnedDecodeError], what str) Pr
 
 // ── I.1. roundtrip всех трёх кодеков чанками по ~1000 байт ──
 
-fn d338_i1_roundtrip(codec DecodeCodec, comp []u8, data []u8, what str) Os Fs Proc {
+fn d338_i1_roundtrip(codec DecodeCodec, comp []u8, data []u8, what str) Os Fs Proc Child ChildStdin ChildStdout DecodeGuard {
     consume cancel = DecodeCancel.new()!!
     consume s = decode_begin(d338_worker(), codec, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel)!!
     mut at = 0
@@ -471,7 +471,7 @@ test "D338.I.3b: session encoded == cap (exact) → success" {
 // Переполнение encoded-капа в потоке: отказ обязан прийти ИЗ feed (до finish);
 // сессия после отказа бросается без finish — cleanup обязан убить и reaping'нуть
 // воркера (проверяется снаружи: токен остаётся у вызывающего).
-fn d338_i3b_overfeed(comp []u8, cancel DecodeCancel) Os Fs Proc -> OwnedDecodeError {
+fn d338_i3b_overfeed(comp []u8, cancel DecodeCancel) Os Fs Proc Child ChildStdin ChildStdout DecodeGuard -> OwnedDecodeError {
     consume s = decode_begin(d338_worker(), DecodeGzip, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel)!!
     s.feed(comp)!!                      // ровно cap — ещё принято
     ro e = match s.feed("x".bytes()) {  // cap+1 → отказ из feed, в потоке
@@ -630,7 +630,7 @@ test "D338.I.7: session pre-issued cancel → DecodeCancelled from decode_begin,
 // reaped-assert доступен: DecodeCancel-токен остаётся у вызывающего
 // (decode_begin берёт его по ссылке, сессия хранит лишь raw-view int), а
 // cleanup выставляет reaped в том же native Cancel record.
-fn d338_i8_abandon(comp []u8, cancel DecodeCancel) Os Fs Proc {
+fn d338_i8_abandon(comp []u8, cancel DecodeCancel) Os Fs Proc Child ChildStdin ChildStdout DecodeGuard {
     consume s = decode_begin(d338_worker(), DecodeGzip, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel)!!
     s.feed(comp)!!
     // no finish — scope exit must kill and reap the worker

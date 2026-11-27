@@ -238,7 +238,7 @@ fn decode_interrupt_raw(h int, deadline_millis int) -> Option[OwnedDecodeError] 
 /// DecodeIntegrity / DecodeTimedOut / DecodeCancelled / DecodeResource /
 /// DecodeIo / DecodeProtocol) all happen before any input is accepted.
 export fn decode_begin(worker DecodeWorker, codec DecodeCodec, limits DecodeLimits,
-                       deadline DecodeDeadline, cancel DecodeCancel) Proc -> Result[DecodeSession, OwnedDecodeError] {
+                       deadline DecodeDeadline, cancel DecodeCancel) Proc Child ChildStdin ChildStdout DecodeGuard -> Result[DecodeSession, OwnedDecodeError] {
     if !decode_absolute(worker.executable) ||
        limits.encoded <= 0 || limits.encoded > DECODE_INPUT_MAX ||
        limits.output <= 0 || limits.output > DECODE_OUTPUT_MAX ||
@@ -409,7 +409,7 @@ export fn DecodeSession consume @cleanup(_outcome ScopeOutcome) {
 /// to be recoverable in bounded time. Linux requires a trusted immutable worker
 /// deployment directory (Proc.start does not support fexecve). macOS is refused.
 export fn decode_owned(worker DecodeWorker, codec DecodeCodec, data []u8,
-                       limits DecodeLimits, deadline DecodeDeadline, cancel DecodeCancel) Proc -> Result[[]u8, OwnedDecodeError] {
+                       limits DecodeLimits, deadline DecodeDeadline, cancel DecodeCancel) Proc Child ChildStdin ChildStdout DecodeGuard -> Result[[]u8, OwnedDecodeError] {
     if !decode_absolute(worker.executable) ||
        limits.encoded <= 0 || limits.encoded > DECODE_INPUT_MAX ||
        limits.output <= 0 || limits.output > DECODE_OUTPUT_MAX ||
