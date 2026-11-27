@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module compress
+
+type CDecodeHandle(int)
+extern "C" fn compress_decode_clock_ms() -> int
+extern "C" fn compress_decode_cancel_new() -> CDecodeHandle
+extern "C" fn compress_decode_cancel_request(token CDecodeHandle) -> ()
+extern "C" fn compress_decode_cancel_free(token CDecodeHandle) -> ()
+extern "C" fn compress_decode_cancelled(token CDecodeHandle) -> int
+extern "C" fn compress_decode_entered(token CDecodeHandle) -> int
+extern "C" fn compress_decode_reaped(token CDecodeHandle) -> int
+extern "C" fn compress_decode_pid(token CDecodeHandle) -> int
+extern "C" fn compress_decode_shift_deadline(token CDecodeHandle, ms int) -> ()
+extern "C" fn compress_decode_mark_entered(token CDecodeHandle) -> ()
+extern "C" fn compress_decode_mark_reaped(token CDecodeHandle) -> ()
+extern "C" fn compress_decode_guard_new(pid int, memory int, cpu_seconds int, deadline_ms int, token CDecodeHandle) -> CDecodeHandle
+extern "C" fn compress_decode_guard_commit(guard CDecodeHandle) -> int
+extern "C" fn compress_decode_guard_free(guard CDecodeHandle) -> ()
+extern "C" fn compress_decode_pin(path *u8, len int) -> CDecodeHandle
+extern "C" fn compress_decode_pin_read(pin CDecodeHandle, out *mut u8, len int) -> int
+extern "C" fn compress_decode_pin_free(pin CDecodeHandle) -> ()
+extern "C" fn compress_worker_io_init() -> int
+extern "C" fn compress_worker_read(out *mut u8, len int) -> int
+extern "C" fn compress_worker_write(data *u8, len int) -> int
+extern "C" fn compress_worker_limits(memory int, cpu_seconds int) -> int
+extern "C" fn compress_worker_exit(code int) -> ()

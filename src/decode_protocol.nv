@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module compress
+
+// NCD2 request: magic, codec(u32), encoded-cap(u64), output-cap(u64),
+// memory-bytes(u64), CPU-seconds(u64), reserved(u64)=0. No input-length field:
+// the end of input is the stdin EOF, the worker counts the received bytes
+// itself and fails closed (exit 71) above encoded-cap.
+// NCA1 resource acknowledgement, NCE1 decode-entry handshake (8 bytes each).
+// NCR1 outcome: code(u32), length(u64), checksum-kind/expected/got(u32),
+// reserved(u32), bytes. Exact stdout EOF and zero process exit are mandatory.
+// No text, error messages, environment, or input fragments cross the protocol.
+const DECODE_INPUT_MAX int = 67108864
+const DECODE_OUTPUT_MAX int = 268435456
+const DECODE_MEMORY_MAX int = 2147483648
+const DECODE_WORKER_MAX int = 67108864
+
+fn decode_put(mut b []u8, n int, width int) {
+    for i in 0..width { b.push(((n >> (i * 8)) & 255) as u8) }
+}
+fn decode_get(b []u8, at int, width int) -> int {
+    mut n = 0
+    for i in 0..width { n = n | ((b[at + i] as int) << (i * 8)) }
+    n
+}
+fn decode_magic(b []u8, text str) -> bool => b.len() >= 4 && b[0..4] == text.bytes()
+fn decode_request(codec int, encoded int, output int, memory int, cpu int) -> []u8 {
+    mut b = "NCD2".bytes()
+    decode_put(b, codec, 4)
+    decode_put(b, encoded, 8)
+    decode_put(b, output, 8)
+    decode_put(b, memory, 8)
+    decode_put(b, cpu, 8)
+    decode_put(b, 0, 8)
+    b
+}
+fn decode_ack(magic str, code int) -> []u8 {
+    mut b = magic.bytes()
+    decode_put(b, code, 4)
+    b
+}
+fn decode_outcome(code int, length int, ck int, expected int, got int) -> []u8 {
+    mut b = "NCR1".bytes()
+    decode_put(b, code, 4)
+    decode_put(b, length, 8)
+    decode_put(b, ck, 4)
+    decode_put(b, expected, 4)
+    decode_put(b, got, 4)
+    decode_put(b, 0, 4)
+    b
+}

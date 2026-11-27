@@ -150,3 +150,6 @@ intptr_t compress_brotli_dec_error(intptr_t h) { (void)h; return -1; }
 void compress_brotli_dec_free(intptr_t h) { (void)h; }
 
 #endif /* NOVA_FFI_HAVE_BROTLIDEC */
+
+/* Owned-process OS boundary, compiled through this existing package shim. */
+#include "decode_process.c"

@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module compress
+
+fn worker_read_exact(length int) -> Option[[]u8] {
+    mut out = []u8.new()
+    mut chunk = []u8.new()
+    chunk.resize(65536, 0 as u8)
+    mut left = length
+    while left > 0 {
+        ro take = left.min(65536)
+        ro n = unsafe { compress_worker_read(chunk.ptr(), take) }
+        if n <= 0 || n > take { return None }
+        out.append(chunk[0..n])
+        left -= n
+    }
+    Some(out)
+}
+fn worker_write(data []u8) -> bool {
+    mut at = 0
+    while at < data.len() {
+        ro take = (data.len() - at).min(65536)
+        ro chunk = data[at..at + take]
+        ro n = unsafe { compress_worker_write(chunk.ptr(), take) }
+        if n <= 0 || n > take { return false }
+        at += n
+    }
+    true
+}
+fn worker_fail_exit(code int) { compress_worker_exit(code) }
+
+/// Internal executable entry, NOT a deadline-interruptible in-process codec.
+/// Exactly one request per process. Never writes secrets or diagnostics to stderr.
+export fn decode_worker_main() {
+    if compress_worker_io_init() != 0 { worker_fail_exit(70); return }
+    ro h = match worker_read_exact(48) {
+        Some(b) => b
+        None => { worker_fail_exit(71); return }
+    }
+    ro codec = decode_get(h, 4, 4)
+    ro encoded = decode_get(h, 8, 8)
+    ro output = decode_get(h, 16, 8)
+    ro memory = decode_get(h, 24, 8)
+    ro cpu = decode_get(h, 32, 8)
+    // Last 8 bytes are reserved for future protocol versions and must be zero.
+    if !decode_magic(h, "NCD2") || codec < 1 || codec > 4 ||
+       encoded <= 0 || encoded > DECODE_INPUT_MAX || output <= 0 || output > DECODE_OUTPUT_MAX ||
+       memory <= 0 || memory > DECODE_MEMORY_MAX ||
+       cpu <= 0 || cpu > 86400 || decode_get(h, 40, 8) != 0 {
+        worker_fail_exit(71); return
+    }
+    if compress_worker_limits(memory, cpu) != 0 {
+        worker_write(decode_ack("NCA1", 1))
+        worker_fail_exit(72); return
+    }
+    if !worker_write(decode_ack("NCA1", 0)) { worker_fail_exit(73); return }
+    // NCD2 carries no input length: read stdin to EOF, counting the received
+    // bytes; exceeding the declared encoded-cap fails closed.
+    mut data = []u8.new()
+    mut chunk = []u8.new()
+    chunk.resize(65536, 0 as u8)
+    loop {
+        ro n = unsafe { compress_worker_read(chunk.ptr(), 65536) }
+        if n < 0 || n > 65536 { worker_fail_exit(71); return }
+        if n == 0 { break }
+        if n > encoded - data.len() { worker_fail_exit(71); return }
+        data.append(chunk[0..n])
+    }
+    if !worker_write(decode_ack("NCE1", 0)) { worker_fail_exit(73); return }
+    ro decoded = if codec == 1 { gzip_decode(data, output) }
+                  else if codec == 2 { inflate(data, output) }
+                  else if codec == 4 { zlib_decode(data, output) }
+                  else { brotli_decode(data, output) }
+    match decoded {
+        Ok(bytes) => {
+            if bytes.len() > output { worker_fail_exit(74); return }
+            if !worker_write(decode_outcome(0, bytes.len(), 0, 0, 0)) || !worker_write(bytes) {
+                worker_fail_exit(73); return
+            }
+        }
+        Err(e) => {
+            ro frame = match e.kind {
+                InvalidData(_) => decode_outcome(1, 0, 0, 0, 0)
+                UnexpectedEof => decode_outcome(2, 0, 0, 0, 0)
+                Checksum { kind, expected, got } => {
+                    ro k = match kind { Crc32 => 1, Adler32 => 2, Isize => 3 }
+                    decode_outcome(3, 0, k, expected as int, got as int)
+                }
+                BadHeader(_) => decode_outcome(4, 0, 0, 0, 0)
+                Bomb(_) => decode_outcome(5, 0, 0, 0, 0)
+                UnsupportedMethod(_) => decode_outcome(6, 0, 0, 0, 0)
+                TrailingData => decode_outcome(7, 0, 0, 0, 0)
+                _ => decode_outcome(8, 0, 0, 0, 0)
+            }
+            if !worker_write(frame) { worker_fail_exit(73); return }
+        }
+    }
+    // _exit avoids runtime teardown diagnostics being mistaken for protocol bytes.
+    compress_worker_exit(0)
+}

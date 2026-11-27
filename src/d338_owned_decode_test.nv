@@ -1,0 +1,668 @@
+// D338 — decode_owned (постановка «nova-compress до production», 0.33 «сервис»):
+// 9 обязательных сценариев поверх изолированного воркера (TASK-production-rework.md):
+//   1  roundtrip (gzip/deflate/brotli);
+//   2  обрезанный EOF — детерминированный отказ, не «успешно усечённый» результат;
+//   3  граница байтового капа: ровно cap — успех, cap-1 — Bomb внутри воркера
+//      (инкрементальный кап до выдачи результата);
+//   4  compression bomb — отказ по лимиту, воркер убит и reaped;
+//   5  отмена и дедлайн строго ПОСЛЕ handshake — fiber-мост raw-ручек:
+//      D338.5 cancel после entered (→ DecodeCancelled) и D338.5b сдвиг
+//      дедлайна в прошлое после entered (→ DecodeTimedOut, reason 2);
+//   6  отказ по memory cap (граница конфигурации);
+//   7  поздний результат не выдаёт успеха после отмены (pre-issued cancel:
+//      Err(DecodeCancelled), entered == false, pid == 0);
+//   8  после каждого kill/cancel — worker_reaped() == true (нет висящих потомков);
+//   9  pin sha256: подменённый бинарь — DecodeIntegrity ДО запуска.
+//
+// Серия D338.I — те же гарантии через инкрементальный session API
+// (decode_begin → feed → finish): encoded-кап проверяется в потоке на каждом
+// feed, cancel/deadline — до записи, выход из scope без finish убивает и
+// reaping'нул воркера через DecodeSession @cleanup.
+//
+// Честность границ: байтовые капы (encoded/output/memory) и время (deadline →
+// CPU-секунды воркера) заявляются РАЗДЕЛЬНО (DecodeLimits vs DecodeDeadline);
+// CPU-лимит ставится watchdog'ом как PerProcessUserTimeLimit / RLIMIT_CPU, а
+// не производным от байтов.
+//
+// Воркер: target/decode-worker.exe, собранный отдельно из src/worker/main.nv
+// (nova build src/worker/main.nv). Путь — константа ниже; sha считается по
+// файлу на месте (пересборка воркера не ломает позитивные сценарии).
+
+module compress
+
+import std.os.{env as os_env}
+import std.fs.{read as fs_read, to_path}
+
+import std.crypto.sha256.{Sha256}
+
+
+// Абсолютный путь к отдельно собранному воркеру (без PATH-поиска по контракту)
+// берётся из окружения — тест переносим, путь не зашит. Гейт включает d338-lane
+// только на машине, где воркер собран (см. target/GATE-owned-decode.md);
+// runtime-skip в test-runner отсутствует (SKIP — только компил-левел).
+fn d338_worker_exe() Os -> str {
+    match os_env("COMPRESS_WORKER_EXE") {
+        Some(p) => p
+        None    => panic("D338: set COMPRESS_WORKER_EXE to the built worker (nova build src/worker/main.nv)")
+    }
+}
+
+fn d338_hex_stream(s str) -> []u8 {
+    ro chars = s.bytes()
+    mut out = []u8.new(cap: chars.len() / 2)
+    mut i = 0
+    while i + 1 < chars.len() {
+        ro hi = d338_hv(chars[i])
+        ro lo = d338_hv(chars[i + 1])
+        out.push(((hi << 4) | lo) as u8)
+        i = i + 2
+    }
+    out
+}
+
+fn d338_hv(c u8) -> int {
+    ro n = c as int
+    if n >= 48 && n <= 57 { n - 48 }
+    else if n >= 97 && n <= 102 { n - 97 + 10 }
+    else { 0 }
+}
+
+fn d338_hex32(s str) -> [32]u8 {
+    // Парсер не поддерживает [0; 32] — как в std/crypto/sha256.nv.
+    mut out [32]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    ro chars = s.bytes()
+    mut i = 0
+    while i + 1 < chars.len() && i / 2 < 32 {
+        ro hi = d338_hv(chars[i])
+        ro lo = d338_hv(chars[i + 1])
+        out[i / 2] = ((hi << 4) | lo) as u8
+        i = i + 2
+    }
+    out
+}
+
+fn d338_worker() Os Fs -> DecodeWorker {
+    // Windows loader env; on Linux the variable is irrelevant — empty is fine.
+    ro sysroot = match os_env("SYSTEMROOT") {
+        Some(p) => p
+        None    => ""
+    }
+    ro data = match fs_read(d338_worker_exe().to_path(), buffer_size: 1 << 20) {
+        Ok(consume b) => b
+        Err(e)        => panic("D338: cannot read worker exe: ${e}")
+    }
+    DecodeWorker { executable: d338_worker_exe(), sha256: Sha256.hash(data), system_root: sysroot }
+}
+
+/// Заведомо НЕ совпадающий pin (сценарий 9).
+fn d338_wrong_worker() Os Fs -> DecodeWorker {
+    ro w = d338_worker()
+    DecodeWorker {
+        executable: w.executable,
+        sha256: d338_hex32("0000000000000000000000000000000000000000000000000000000000000000"),
+        system_root: w.system_root
+    }
+}
+
+fn d338_limits(encoded int, output int) -> DecodeLimits =>
+    { encoded, output, memory: 2147483648 }
+
+fn d338_deadline(ms int) -> DecodeDeadline => DecodeDeadline.now().plus_millis(ms)!!
+
+fn d338_plain(n int) -> []u8 {
+    mut out = []u8.new(cap: n)
+    mut i = 0
+    while i < n { out.push((i % 251) as u8); i = i + 1 }
+    out
+}
+
+fn d338_err_name(e OwnedDecodeError) -> str => match e {
+    DecodeConfiguration => "Configuration"
+    DecodeIntegrity     => "Integrity"
+    DecodeInputLimit    => "InputLimit"
+    DecodeResource      => "Resource"
+    DecodeCancelled     => "Cancelled"
+    DecodeTimedOut      => "TimedOut"
+    DecodeProtocol      => "Protocol"
+    DecodeIo            => "Io"
+    DecodeWorkerExit(_) => "WorkerExit"
+    DecodeCleanup       => "Cleanup"
+    DecodeFailure(_)    => "Failure"
+}
+
+fn d338_expect_ok(r Result[[]u8, OwnedDecodeError], want []u8, what str) {
+    match r {
+        Ok(consume got) => assert(got == want)
+        Err(e)          => panic("${what}: expected Ok, got Err(${d338_err_name(e)})")
+    }
+}
+
+fn d338_expect_dead(r Result[[]u8, OwnedDecodeError], what str) -> OwnedDecodeError {
+    match r {
+        Ok(_)  => panic("${what}: expected a definite failure, got Ok — limited/truncated input MUST NOT yield partial success")
+        Err(e) => e
+    }
+}
+
+
+// ── 1. roundtrip: все три кодека ──
+
+test "D338.1: roundtrip deflate — owned worker" {
+    ro data = d338_plain(16384)
+    ro comp = deflate(data, CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    d338_expect_ok(
+        decode_owned(d338_worker(), DecodeDeflate, comp, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel),
+        data, "deflate")
+    assert(cancel.worker_reaped())
+}
+
+test "D338.1: roundtrip gzip — owned worker" {
+    ro data = d338_plain(16384)
+    ro comp = gzip_encode(data, CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    d338_expect_ok(
+        decode_owned(d338_worker(), DecodeGzip, comp, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel),
+        data, "gzip")
+    assert(cancel.worker_reaped())
+}
+
+test "D338.1: roundtrip brotli — owned worker (RFC 7932 vector)" {
+    ro comp = d338_hex_stream("1b130000a4b0b2ea8147028a")
+    consume cancel = DecodeCancel.new()!!
+    d338_expect_ok(
+        decode_owned(d338_worker(), DecodeBrotli, comp, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel),
+        "XXXXXXXXXXYYYYYYYYYY".bytes(), "brotli")
+    assert(cancel.worker_reaped())
+}
+
+
+// ── 2. обрезанный EOF: детерминированный отказ ──
+
+test "D338.2: truncated gzip → definite failure, no partial success, worker reaped" {
+    ro data = d338_plain(8192)
+    mut comp = gzip_encode(data, CompressLevel.default())!!
+    comp.truncate(comp.len() - 4)   // срезали CRC-хвост
+    consume cancel = DecodeCancel.new()!!
+    d338_expect_dead(
+        decode_owned(d338_worker(), DecodeGzip, comp, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel),
+        "truncated")
+    assert(cancel.worker_reaped())
+}
+
+
+// ── 3. граница байтового капа: cap — успех, cap-1 — отказ во время потока ──
+
+test "D338.3: output == cap → success" {
+    ro data = "A".repeat(100).bytes()
+    ro comp = deflate(data, CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    d338_expect_ok(
+        decode_owned(d338_worker(), DecodeDeflate, comp, d338_limits(comp.len(), 100), d338_deadline(30000), cancel),
+        data, "cap-boundary")
+    assert(cancel.worker_reaped())
+}
+
+test "D338.3: output 100 > cap 99 (by one byte) → Bomb DURING the stream, worker reaped" {
+    ro data = "A".repeat(100).bytes()
+    ro comp = deflate(data, CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    ro e = d338_expect_dead(
+        decode_owned(d338_worker(), DecodeDeflate, comp, d338_limits(comp.len(), 99), d338_deadline(30000), cancel),
+        "cap-1")
+    match e {
+        DecodeFailure(b) => assert(b.is_bomb())
+        other            => panic("cap-1: expected DecodeFailure(Bomb), got ${d338_err_name(other)}")
+    }
+    assert(cancel.worker_entered())   // отказ в потоке, не до handshake
+    assert(cancel.worker_reaped())
+}
+
+
+// ── 4. compression bomb ──
+
+test "D338.4: compression bomb → limit refusal, worker killed and reaped" {
+    ro data = "A".repeat(200000).bytes()
+    ro comp = deflate(data, CompressLevel.best())!!
+    consume cancel = DecodeCancel.new()!!
+    ro e = d338_expect_dead(
+        decode_owned(d338_worker(), DecodeDeflate, comp, d338_limits(comp.len(), 1024), d338_deadline(30000), cancel),
+        "bomb")
+    match e {
+        DecodeFailure(b) => assert(b.is_bomb())
+        other            => panic("bomb: expected DecodeFailure(Bomb), got ${d338_err_name(other)}")
+    }
+    assert(cancel.worker_reaped())
+}
+
+
+// ── 5. cancel строго после handshake-entered (детерминированный fiber-мост) ──
+
+test "D338.5: cancel AFTER handshake-entered — worker reaped, no partial output" {
+    // Детерминизм НЕ зависит от скорости машины (правка по приёмке 2026-11-24,
+    // «иным способом»): fiber-мост через raw-ручки (int копируем между
+    // fiber'ами, токен остаётся consume-владельцем decode_owned) запрашивает
+    // cancel ТОЛЬКО когда entered уже выставлен (NCE1 принят) — cancel
+    // приходит через миллисекунды после handshake, поэтому Ok недостижим и
+    // исход строго DecodeCancelled (guard_commit reason 1). Deadline 60 s —
+    // лишь страховка от «успеха».
+    ro data = "x".repeat(128000000).bytes()
+    ro comp = deflate(data, CompressLevel.best())!!
+    consume cancel = DecodeCancel.new()!!
+    ro h = cancel.raw_handle()
+    supervised {
+        spawn {
+            while !decode_cancel_entered_raw(h) { 1.to_millis().sleep() }
+            decode_cancel_request_raw(h)
+        }
+        ro e = d338_expect_dead(
+            decode_owned(d338_worker(), DecodeDeflate, comp,
+                         { encoded: comp.len(), output: 1 << 27, memory: 2147483648 },
+                         d338_deadline(60000), cancel),
+            "post-handshake cancel")
+        match e {
+            DecodeCancelled => ()
+            other           => panic("post-handshake cancel: expected Cancelled, got ${d338_err_name(other)}")
+        }
+        assert(cancel.worker_entered())   // cancel случился ПОСЛЕ handshake
+        assert(cancel.worker_reaped())    // потомков не осталось
+    }
+}
+
+// ── 5b. дедлайн истёк в полёте ПОСЛЕ handshake (reason 2) ──
+
+test "D338.5b: deadline expires in-flight AFTER handshake → DecodeTimedOut (reason 2)" {
+    // Тот же детерминированный fiber-мост: как только entered выставлен,
+    // пробуем ПРОДЛИТЬ дедлайн (+60 s — обязан быть no-op: контракт
+    // shortening-only ручки, продление невозможно) и сразу укорачиваем на
+    // −60 s — watchdog убивает воркер, guard_commit возвращает reason 2.
+    // Исход строго DecodeTimedOut независимо от скорости машины; Cancelled
+    // недостижим (cancel не запрашивается), Ok недостижим (продлить дедлайн
+    // нельзя, декод заведомо дольше 0 s после сдвига).
+    ro data = "x".repeat(128000000).bytes()
+    ro comp = deflate(data, CompressLevel.best())!!
+    consume cancel = DecodeCancel.new()!!
+    ro h = cancel.raw_handle()
+    supervised {
+        spawn {
+            while !decode_cancel_entered_raw(h) { 1.to_millis().sleep() }
+            decode_cancel_shift_deadline_raw(h, 60000)        // no-op: продление запрещено
+            decode_cancel_shift_deadline_raw(h, 0 - 60000)    // укорочение → reason 2
+        }
+        ro e = d338_expect_dead(
+            decode_owned(d338_worker(), DecodeDeflate, comp,
+                         { encoded: comp.len(), output: 1 << 27, memory: 2147483648 },
+                         d338_deadline(60000), cancel),
+            "in-flight deadline")
+        match e {
+            DecodeTimedOut  => ()
+            other           => panic("in-flight deadline: expected TimedOut, got ${d338_err_name(other)}")
+        }
+        assert(cancel.worker_entered())
+        assert(cancel.worker_reaped())
+    }
+}
+
+// ── 6. отказ по memory cap (граница конфигурации) ──
+
+test "D338.6: memory cap over the hard ceiling → DecodeConfiguration, nothing spawned" {
+    ro comp = deflate(d338_plain(64), CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    ro e = d338_expect_dead(
+        decode_owned(d338_worker(), DecodeDeflate, comp,
+                     DecodeLimits { encoded: comp.len(), output: 1 << 20, memory: 2147483648 + 1 },
+                     d338_deadline(30000), cancel),
+        "memory ceiling")
+    match e {
+        DecodeConfiguration => ()
+        other               => panic("memory ceiling: expected DecodeConfiguration, got ${d338_err_name(other)}")
+    }
+    assert(!cancel.worker_entered())
+    assert(cancel.worker_pid() == 0)
+}
+
+
+// ── 7. поздний результат после отмены не выдаёт успеха ──
+
+test "D338.7: pre-issued cancel → DecodeCancelled, never launched, no success escapes" {
+    ro data = d338_plain(4096)
+    ro comp = deflate(data, CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    cancel.cancel()
+    assert(cancel.is_cancelled())
+    ro e = d338_expect_dead(
+        decode_owned(d338_worker(), DecodeDeflate, comp, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel),
+        "pre-cancelled")
+    match e {
+        DecodeCancelled => ()
+        other           => panic("pre-cancelled: expected DecodeCancelled, got ${d338_err_name(other)}")
+    }
+    assert(!cancel.worker_entered())
+    assert(cancel.worker_pid() == 0)
+}
+
+
+// ── 9. pin sha256: подмена бинаря — отказ до запуска ──
+
+test "D338.9: substituted worker binary (wrong pin) → DecodeIntegrity BEFORE spawn" {
+    ro comp = deflate(d338_plain(64), CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    ro e = d338_expect_dead(
+        decode_owned(d338_wrong_worker(), DecodeDeflate, comp, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel),
+        "wrong pin")
+    match e {
+        DecodeIntegrity => ()
+        other           => panic("wrong pin: expected DecodeIntegrity, got ${d338_err_name(other)}")
+    }
+    assert(!cancel.worker_entered())
+    assert(cancel.worker_pid() == 0)
+}
+
+
+// ── D338.I — инкрементальный session API (decode_begin → feed → finish) ──
+//
+// Те же гарантии честности, что у decode_owned (который теперь обёртка над
+// этим API), но границы проверяются на КАЖДОМ шаге потока: encoded-кап — в
+// feed (в потоке, до finish), cancel/deadline — до записи, encoded-переполнение
+// на стороне воркера — fail-closed (exit 71).
+
+fn d338_expect_begin_err(r Result[DecodeSession, OwnedDecodeError], what str) Proc -> OwnedDecodeError {
+    match r {
+        Ok(consume s) => {
+            ro _r = s.finish()
+            panic("${what}: expected a begin refusal, got a live session")
+        }
+        Err(e) => e
+    }
+}
+
+// ── I.1. roundtrip всех трёх кодеков чанками по ~1000 байт ──
+
+fn d338_i1_roundtrip(codec DecodeCodec, comp []u8, data []u8, what str) Os Fs Proc {
+    consume cancel = DecodeCancel.new()!!
+    consume s = decode_begin(d338_worker(), codec, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel)!!
+    mut at = 0
+    while at < comp.len() {
+        ro part = comp[at..(at + (comp.len() - at).min(1000))]
+        s.feed(part)!!
+        at += part.len()
+    }
+    d338_expect_ok(s.finish(), data, what)
+    assert(cancel.worker_reaped())
+}
+
+test "D338.I.1: session roundtrip deflate — 1000-byte feeds" {
+    ro data = d338_plain(16384)
+    ro comp = deflate(data, CompressLevel.default())!!
+    d338_i1_roundtrip(DecodeDeflate, comp, data, "I.1 deflate")
+}
+
+test "D338.I.1: session roundtrip gzip — 1000-byte feeds" {
+    ro data = d338_plain(16384)
+    ro comp = gzip_encode(data, CompressLevel.default())!!
+    d338_i1_roundtrip(DecodeGzip, comp, data, "I.1 gzip")
+}
+
+test "D338.I.1: session roundtrip brotli — 1000-byte feeds (RFC 7932 vector)" {
+    ro comp = d338_hex_stream("1b130000a4b0b2ea8147028a")
+    d338_i1_roundtrip(DecodeBrotli, comp, "XXXXXXXXXXYYYYYYYYYY".bytes(), "I.1 brotli")
+}
+
+
+// ── I.2. обрезанный gzip через feed → finish строго Err, reaped ──
+
+test "D338.I.2: truncated gzip via feed → finish strictly Err, no partial success, reaped" {
+    ro data = d338_plain(8192)
+    mut comp = gzip_encode(data, CompressLevel.default())!!
+    comp.truncate(comp.len() - 4)
+    consume cancel = DecodeCancel.new()!!
+    consume s = decode_begin(d338_worker(), DecodeGzip, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel)!!
+    s.feed(comp)!!
+    d338_expect_dead(s.finish(), "I.2 truncated")
+    assert(cancel.worker_reaped())
+}
+
+
+// ── I.3a. output-кап: ровно cap — успех, cap-1 — Bomb в потоке ──
+
+test "D338.I.3a: session output == cap → success" {
+    ro data = "A".repeat(100).bytes()
+    ro comp = deflate(data, CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    consume s = decode_begin(d338_worker(), DecodeDeflate, d338_limits(comp.len(), 100), d338_deadline(30000), cancel)!!
+    s.feed(comp)!!
+    d338_expect_ok(s.finish(), data, "I.3a cap-boundary")
+    assert(cancel.worker_reaped())
+}
+
+test "D338.I.3a: session output 100 > cap 99 → DecodeFailure(Bomb), entered, reaped" {
+    ro data = "A".repeat(100).bytes()
+    ro comp = deflate(data, CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    consume s = decode_begin(d338_worker(), DecodeDeflate, d338_limits(comp.len(), 99), d338_deadline(30000), cancel)!!
+    s.feed(comp)!!
+    ro e = d338_expect_dead(s.finish(), "I.3a cap-1")
+    match e {
+        DecodeFailure(b) => assert(b.is_bomb())
+        other            => panic("I.3a cap-1: expected DecodeFailure(Bomb), got ${d338_err_name(other)}")
+    }
+    assert(cancel.worker_entered())
+    assert(cancel.worker_reaped())
+}
+
+
+// ── I.3b. encoded-кап в потоке: сумма feed == cap — успех; cap+1 — DecodeInputLimit ИЗ feed ──
+
+test "D338.I.3b: session encoded == cap (exact) → success" {
+    ro data = d338_plain(4096)
+    ro comp = gzip_encode(data, CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    consume s = decode_begin(d338_worker(), DecodeGzip, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel)!!
+    s.feed(comp)!!                      // суммарно ровно cap
+    d338_expect_ok(s.finish(), data, "I.3b encoded exact cap")
+    assert(cancel.worker_reaped())
+}
+
+// Переполнение encoded-капа в потоке: отказ обязан прийти ИЗ feed (до finish);
+// сессия после отказа бросается без finish — cleanup обязан убить и reaping'нуть
+// воркера (проверяется снаружи: токен остаётся у вызывающего).
+fn d338_i3b_overfeed(comp []u8, cancel DecodeCancel) Os Fs Proc -> OwnedDecodeError {
+    consume s = decode_begin(d338_worker(), DecodeGzip, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel)!!
+    s.feed(comp)!!                      // ровно cap — ещё принято
+    ro e = match s.feed("x".bytes()) {  // cap+1 → отказ из feed, в потоке
+        Err(e) => e
+        Ok(_)  => panic("I.3b: feed accepted a chunk over the encoded cap")
+    }
+    e   // scope-exit без finish: cleanup kill+reap
+}
+
+test "D338.I.3b: feed cap+1 → DecodeInputLimit FROM feed (in-stream), cleanup reaps" {
+    ro comp = gzip_encode(d338_plain(4096), CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    ro e = d338_i3b_overfeed(comp, cancel)
+    match e {
+        DecodeInputLimit => ()
+        other            => panic("I.3b: expected InputLimit from feed, got ${d338_err_name(other)}")
+    }
+    assert(!cancel.worker_entered())    // finish не выполнялся — NCE1 не читался
+    assert(cancel.worker_reaped())      // cleanup убил и reaping'нул воркера
+}
+
+
+// ── I.4. bomb через инкрементальный путь ──
+
+test "D338.I.4: compression bomb via session → DecodeFailure(Bomb), worker reaped" {
+    ro data = "A".repeat(200000).bytes()
+    ro comp = deflate(data, CompressLevel.best())!!
+    consume cancel = DecodeCancel.new()!!
+    consume s = decode_begin(d338_worker(), DecodeDeflate, d338_limits(comp.len(), 1024), d338_deadline(30000), cancel)!!
+    s.feed(comp)!!
+    ro e = d338_expect_dead(s.finish(), "I.4 bomb")
+    match e {
+        DecodeFailure(b) => assert(b.is_bomb())
+        other            => panic("I.4 bomb: expected DecodeFailure(Bomb), got ${d338_err_name(other)}")
+    }
+    assert(cancel.worker_reaped())
+}
+
+
+// ── I.5. cancel после handshake-entered (fiber-мост raw-ручек, session API) ──
+
+test "D338.I.5: session cancel AFTER handshake-entered — strictly DecodeCancelled, reaped" {
+    // Тот же детерминированный fiber-мост, что в D338.5: cancel запрашивается
+    // только после выставления entered (NCE1 принят внутри finish) — Ok
+    // недостижим, исход строго DecodeCancelled (guard_commit reason 1).
+    ro data = "x".repeat(128000000).bytes()
+    ro comp = deflate(data, CompressLevel.best())!!
+    consume cancel = DecodeCancel.new()!!
+    ro h = cancel.raw_handle()
+    supervised {
+        spawn {
+            while !decode_cancel_entered_raw(h) { 1.to_millis().sleep() }
+            decode_cancel_request_raw(h)
+        }
+        ro limits = DecodeLimits { encoded: comp.len(), output: 1 << 27, memory: 2147483648 }
+        consume s = decode_begin(d338_worker(), DecodeDeflate, limits, d338_deadline(60000), cancel)!!
+        s.feed(comp)!!
+        ro e = d338_expect_dead(s.finish(), "I.5 post-handshake cancel")
+        match e {
+            DecodeCancelled => ()
+            other           => panic("I.5: expected Cancelled, got ${d338_err_name(other)}")
+        }
+        assert(cancel.worker_entered())
+        assert(cancel.worker_reaped())
+    }
+}
+
+test "D338.I.5c: cancel requested between feeds (before finish) — strictly DecodeCancelled" {
+    // Cancel приходит после последнего feed, до finish: ни один путь не выдаёт
+    // успеха после отмены — guard_commit reason 1 решает строго.
+    ro data = d338_plain(1 << 20)
+    ro comp = deflate(data, CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    consume s = decode_begin(d338_worker(), DecodeDeflate, d338_limits(comp.len(), 1 << 21), d338_deadline(30000), cancel)!!
+    ro half = comp.len() / 2
+    s.feed(comp[0..half])!!
+    cancel.cancel()
+    ro e = d338_expect_dead(s.finish(), "I.5c cancel between feeds")
+    match e {
+        DecodeCancelled => ()
+        other           => panic("I.5c: expected Cancelled, got ${d338_err_name(other)}")
+    }
+    assert(cancel.worker_reaped())
+}
+
+
+// ── I.5b. сдвиг дедлайна в прошлое после entered (session API) ──
+
+test "D338.I.5b: session deadline shift AFTER handshake → strictly DecodeTimedOut (reason 2)" {
+    ro data = "x".repeat(128000000).bytes()
+    ro comp = deflate(data, CompressLevel.best())!!
+    consume cancel = DecodeCancel.new()!!
+    ro h = cancel.raw_handle()
+    supervised {
+        spawn {
+            while !decode_cancel_entered_raw(h) { 1.to_millis().sleep() }
+            decode_cancel_shift_deadline_raw(h, 60000)        // no-op: продление запрещено
+            decode_cancel_shift_deadline_raw(h, 0 - 60000)    // укорочение → reason 2
+        }
+        ro limits = DecodeLimits { encoded: comp.len(), output: 1 << 27, memory: 2147483648 }
+        consume s = decode_begin(d338_worker(), DecodeDeflate, limits, d338_deadline(60000), cancel)!!
+        s.feed(comp)!!
+        ro e = d338_expect_dead(s.finish(), "I.5b in-flight deadline")
+        match e {
+            DecodeTimedOut  => ()
+            other           => panic("I.5b: expected TimedOut, got ${d338_err_name(other)}")
+        }
+        assert(cancel.worker_entered())
+        assert(cancel.worker_reaped())
+    }
+}
+
+
+// ── I.6. memory cap сверх потолка → DecodeConfiguration из decode_begin ──
+
+test "D338.I.6: session memory cap over the hard ceiling → DecodeConfiguration, pid == 0" {
+    ro comp = deflate(d338_plain(64), CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    ro e = d338_expect_begin_err(
+        decode_begin(d338_worker(), DecodeDeflate,
+                     DecodeLimits { encoded: comp.len(), output: 1 << 20, memory: 2147483648 + 1 },
+                     d338_deadline(30000), cancel),
+        "I.6 memory ceiling")
+    match e {
+        DecodeConfiguration => ()
+        other               => panic("I.6: expected DecodeConfiguration, got ${d338_err_name(other)}")
+    }
+    assert(!cancel.worker_entered())
+    assert(cancel.worker_pid() == 0)
+}
+
+
+// ── I.7. pre-issued cancel → DecodeCancelled из decode_begin, ничего не запущено ──
+
+test "D338.I.7: session pre-issued cancel → DecodeCancelled from decode_begin, pid == 0" {
+    ro comp = deflate(d338_plain(4096), CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    cancel.cancel()
+    assert(cancel.is_cancelled())
+    ro e = d338_expect_begin_err(
+        decode_begin(d338_worker(), DecodeDeflate, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel),
+        "I.7 pre-cancelled")
+    match e {
+        DecodeCancelled => ()
+        other           => panic("I.7: expected DecodeCancelled, got ${d338_err_name(other)}")
+    }
+    assert(!cancel.worker_entered())
+    assert(cancel.worker_pid() == 0)
+}
+
+
+// ── I.8. утечки: выход из scope после begin+feed БЕЗ finish → cleanup kill+reap ──
+
+// Воркер запущен, данные скормлены, finish НЕ вызывается: выход из scope обязан
+// убить воркера (hard kill) и reaping'нуть его в бюджете 1000 мс. Прямой
+// reaped-assert доступен: DecodeCancel-токен остаётся у вызывающего
+// (decode_begin берёт его по ссылке, сессия хранит лишь raw-view int), а
+// cleanup выставляет reaped в том же native Cancel record.
+fn d338_i8_abandon(comp []u8, cancel DecodeCancel) Os Fs Proc {
+    consume s = decode_begin(d338_worker(), DecodeGzip, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel)!!
+    s.feed(comp)!!
+    // no finish — scope exit must kill and reap the worker
+}
+
+test "D338.I.8: begin+feed then scope exit WITHOUT finish → cleanup killed and reaped the worker" {
+    ro comp = gzip_encode(d338_plain(8192), CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    d338_i8_abandon(comp, cancel)
+    assert(cancel.worker_reaped())
+    // Контроль: следующий decode_owned с тем же окружением успешен.
+    ro data = d338_plain(4096)
+    ro comp2 = gzip_encode(data, CompressLevel.default())!!
+    consume cancel2 = DecodeCancel.new()!!
+    d338_expect_ok(
+        decode_owned(d338_worker(), DecodeGzip, comp2, d338_limits(comp2.len(), 1 << 20), d338_deadline(30000), cancel2),
+        data, "I.8 post-abandon control")
+}
+
+
+// ── I.9. неверный pin → DecodeIntegrity из decode_begin, ничего не запущено ──
+
+test "D338.I.9: session wrong pin → DecodeIntegrity from decode_begin, pid == 0" {
+    ro comp = deflate(d338_plain(64), CompressLevel.default())!!
+    consume cancel = DecodeCancel.new()!!
+    ro e = d338_expect_begin_err(
+        decode_begin(d338_wrong_worker(), DecodeDeflate, d338_limits(comp.len(), 1 << 20), d338_deadline(30000), cancel),
+        "I.9 wrong pin")
+    match e {
+        DecodeIntegrity => ()
+        other           => panic("I.9: expected DecodeIntegrity, got ${d338_err_name(other)}")
+    }
+    assert(!cancel.worker_entered())
+    assert(cancel.worker_pid() == 0)
+}

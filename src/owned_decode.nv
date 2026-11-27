@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+module compress
+
+import std.os.{Command, Child, ChildStdout, Stdio, Tree, Signal, Proc, ExitStatus}
+import std.crypto.sha256.{Sha256}
+import std.time.duration
+
+/// All three full native codecs use the SAME isolated-process protocol.
+export type DecodeCodec enum
+    | DecodeGzip | DecodeDeflate | DecodeBrotli | DecodeZlib
+
+/// No ambient executable lookup or environment-based policy. The executable must
+/// be separately compiled and deployed at an immutable, trusted absolute path.
+/// SHA-256 is checked on each execution, with the file pinned through spawn.
+export type DecodeWorker value {
+    ro executable str
+    ro sha256 [32]u8
+    // Explicit Windows loader configuration; no ambient SYSTEMROOT inheritance.
+    ro system_root str
+}
+
+/// Mandatory positive caps, including native/GC allocations in the worker.
+/// Hard ceilings: encoded <=64MiB, output <=256MiB, process memory <=2GiB.
+/// Memory exhaustion is a failed worker, NEVER partial decoded success.
+///
+/// [M-owned-decode-linux-rlimit-as] Platform semantics of `memory`:
+///   - Windows: job-object cap on COMMITTED memory — exact 2 GiB ceiling;
+///   - Linux: `RLIMIT_AS = memory + 4 GiB` (VA headroom for nova_rt fiber-arena
+///     and libgc reservations; both reserve VIRTUAL space far above heap). The
+///     effective heap ceiling on Linux is therefore looser than on Windows, and
+///     oversubscription fails DEFINITELY (malloc failure / kernel OOM). The
+///     4 GiB constant is bound to the nova_rt/libgc of Oracle 0.1.6 — on a
+///     runtime upgrade the worker may abort at start unless the floor is
+///     re-measured (check: run the worker under the new guard limits).
+export type DecodeLimits value { ro encoded int, ro output int, ro memory int }
+
+/// Absolute instant on the real OS monotonic millisecond clock, NOT the mocked
+/// Time effect. One budget covers verification, launch, pipes, decode and exit.
+export type DecodeDeadline value priv { millis int }
+export fn DecodeDeadline.now() -> DecodeDeadline => { millis: compress_decode_clock_ms() }
+export fn DecodeDeadline @absolute_millis() -> int => @millis
+export fn DecodeDeadline @plus_millis(ms int) -> Result[DecodeDeadline, OwnedDecodeError] {
+    if ms <= 0 || ms > 86400000 || @millis < 0 || @millis > 9223372036768375807 {
+        return Err(DecodeConfiguration)
+    }
+    Ok(DecodeDeadline { millis: @millis + ms })
+}
+
+/// One operation per token. The owner must outlive borrowed calls/fibers.
+/// cancel() is thread-safe and latching; the native watchdog kills within its
+/// 2ms observation quantum (plus OS scheduling), even during native CPU work.
+export type DecodeCancel consume value priv { handle CDecodeHandle }
+export fn DecodeCancel.new() -> Result[DecodeCancel, OwnedDecodeError] {
+    ro h = compress_decode_cancel_new()
+    if (h as int) == 0 { Err(DecodeResource) } else { Ok(DecodeCancel { handle: h }) }
+}
+export fn DecodeCancel @cancel() { compress_decode_cancel_request(@handle) }
+export fn DecodeCancel @is_cancelled() -> bool => compress_decode_cancelled(@handle) != 0
+/// Observability for deterministic admission/cancellation probes; no input data.
+export fn DecodeCancel @worker_entered() -> bool => compress_decode_entered(@handle) != 0
+export fn DecodeCancel @worker_reaped() -> bool => compress_decode_reaped(@handle) != 0
+export fn DecodeCancel @worker_pid() -> int => compress_decode_pid(@handle)
+
+/// Raw native handle + request/entered probes for DETERMINISTIC cancellation
+/// probes (D338.5): the int is copyable across fibers, so a bridge fiber can
+/// poll `entered` and request cancellation while the token itself stays
+/// consume-owned by the running decode_owned. Same native entry points the
+/// watchdog honours — request latches, kill happens within the observation
+/// quantum.
+///
+/// OWNERSHIP / LIFETIME CONTRACT: the int is a BORROWED view of the token's
+/// native Cancel record. It is valid ONLY while the owning DecodeCancel is
+/// alive (i.e., during a running decode_owned / before the token's scope
+/// cleanup). Using the raw handle after the token is freed is use-after-free;
+/// a bridge fiber must be joined before the token's scope exits (supervised
+/// scope join guarantees this). Public surface since 0.1.x — document in
+/// release notes.
+export fn DecodeCancel @raw_handle() -> int => @handle as int
+export fn decode_cancel_request_raw(h int) { compress_decode_cancel_request(h as CDecodeHandle) }
+export fn decode_cancel_entered_raw(h int) -> bool => compress_decode_entered(h as CDecodeHandle) != 0
+/// SHORTEN-only shift of every guard deadline bound to this token
+/// (deterministic in-flight-timeout probes): call strictly after the entered
+/// flag, e.g. `shift(h, 0 - 60000)` expires a 60 s deadline at once →
+/// DecodeTimedOut, guard_commit reason 2. Positive `ms` is a no-op and the
+/// accumulated shift can never push a deadline later than its original value
+/// (a raw-handle holder cannot weaken the time limit). Probe-only entry;
+/// production code never shifts.
+export fn decode_cancel_shift_deadline_raw(h int, ms int) { compress_decode_shift_deadline(h as CDecodeHandle, ms) }
+export fn DecodeCancel consume @cleanup(_outcome ScopeOutcome) { compress_decode_cancel_free(@handle) }
+
+export type OwnedDecodeError enum
+    | DecodeConfiguration | DecodeIntegrity | DecodeInputLimit | DecodeResource
+    | DecodeCancelled | DecodeTimedOut | DecodeProtocol | DecodeIo
+    | DecodeWorkerExit(int) | DecodeCleanup | DecodeFailure(CompressError)
+
+// Pin and guard are affine; their cleanup does not depend on ambient Proc/Time.
+type DecodePin consume value priv { handle CDecodeHandle }
+fn DecodePin consume @cleanup(_outcome ScopeOutcome) { compress_decode_pin_free(@handle) }
+type DecodeGuard consume value priv { handle CDecodeHandle }
+fn DecodeGuard consume @cleanup(_outcome ScopeOutcome) { compress_decode_guard_free(@handle) }
+
+fn decode_absolute(path str) -> bool {
+    ro b = path.bytes()
+    if b.len() == 0 { return false }
+    for c in b { if c == 0 { return false } }
+    // No drive-relative or executable-name PATH search.
+    b[0] == 47 || (b.len() >= 3 && b[1] == 58 && (b[2] == 47 || b[2] == 92))
+}
+fn decode_interrupt(cancel DecodeCancel, deadline DecodeDeadline) -> Option[OwnedDecodeError] {
+    if cancel.is_cancelled() { Some(DecodeCancelled) }
+    else if compress_decode_clock_ms() >= deadline.millis { Some(DecodeTimedOut) }
+    else { None }
+}
+fn decode_verify(pin DecodePin, expected [32]u8, cancel DecodeCancel, deadline DecodeDeadline) -> Result[(), OwnedDecodeError] {
+    mut state = Sha256.new()
+    mut buf = []u8.new()
+    buf.resize(65536, 0 as u8)
+    mut total = 0
+    loop {
+        match decode_interrupt(cancel, deadline) { Some(e) => return Err(e), None => () }
+        ro n = unsafe { compress_decode_pin_read(pin.handle, buf.ptr(), buf.len()) }
+        if n < 0 || n > buf.len() { return Err(DecodeIntegrity) }
+        if n == 0 { break }
+        if n > DECODE_WORKER_MAX - total { return Err(DecodeIntegrity) }
+        total += n
+        state.update(buf[0..n])
+    }
+    // Fixed-array `==` is not codegen-supported on 0.1.6 — compare byte-wise.
+    mut mismatch = false
+    ro digest = state.finalize()
+    for i in 0..32 { if digest[i] != expected[i] { mismatch = true } }
+    if total == 0 || mismatch { Err(DecodeIntegrity) } else { Ok(()) }
+}
+fn decode_command(worker DecodeWorker) -> Command {
+    mut cmd = Command.new(worker.executable).env_clear().tree(Tree.Group)
+        .stdin(Stdio.Piped).stdout(Stdio.Piped).stderr(Stdio.Null)
+    // libuv explicitly adds missing required Windows vars. Override EVERY one,
+    // not just env_clear(): no inherited profile, domain, PATH or credentials.
+    for key in ["HOMEDRIVE", "HOMEPATH", "LOGONSERVER", "PATH", "SYSTEMDRIVE", "TEMP", "USERDOMAIN", "USERNAME", "USERPROFILE"] {
+        cmd.env(key, "")
+    }
+    cmd.env("SYSTEMROOT", worker.system_root).env("WINDIR", worker.system_root)
+    decode_worker_arena_env(cmd)
+}
+
+// [M-owned-decode-linux-rlimit-as] на Linux guarded-воркеру задаётся компактная
+// fiber-арена (воркер одноволоконный): уменьшает VA-резерв, который обязан
+// поместиться в RLIMIT_AS = memory + 4 ГиБ (см. native/decode_process.c).
+// Windows-вариант — no-op (win-арена эти ручки не читает).
+#cfg(target_os = "linux")
+fn decode_worker_arena_env(mut cmd Command) -> Command =>
+    cmd.env("NOVA_FIBER_STACK", "512KB").env("NOVA_FIBERS_PER_WORKER", "64")
+       .env("GC_NPROCS", "1")
+
+#cfg(!target_os = "linux")
+fn decode_worker_arena_env(mut cmd Command) -> Command => cmd
+fn decode_launch(worker DecodeWorker) Proc -> Result[Child, OwnedDecodeError] {
+    match decode_command(worker).start() {
+        Ok(consume c) => Ok(c)
+        Err(_) => Err(DecodeIo)
+    }
+}
+fn decode_read_exact(mut rx ChildStdout, length int) Proc -> Result[[]u8, OwnedDecodeError] {
+    mut out = []u8.new()
+    mut buf = []u8.new()
+    buf.resize(65536, 0 as u8)
+    mut left = length
+    while left > 0 {
+        // read is given only remaining capacity, never allocates a declared oversize.
+        mut chunk = buf[0..left.min(buf.len())]
+        ro n = match rx.read(chunk) { Ok(n) => n, Err(_) => return Err(DecodeIo) }
+        if n <= 0 || n > chunk.len() { return Err(DecodeProtocol) }
+        out.append(chunk[0..n])
+        left -= n
+    }
+    Ok(out)
+}
+fn decode_parse(h []u8, output int) -> Result[(), OwnedDecodeError] {
+    if !decode_magic(h, "NCR1") || decode_get(h, 28, 4) != 0 { return Err(DecodeProtocol) }
+    ro code = decode_get(h, 4, 4)
+    ro length = decode_get(h, 8, 8)
+    if code < 0 || code > 8 || length < 0 || length > output { return Err(DecodeProtocol) }
+    if code != 0 && length != 0 { return Err(DecodeProtocol) }
+    if code != 3 && (decode_get(h, 16, 4) != 0 || decode_get(h, 20, 4) != 0 || decode_get(h, 24, 4) != 0) {
+        return Err(DecodeProtocol)
+    }
+    if code == 3 && (decode_get(h, 16, 4) < 1 || decode_get(h, 16, 4) > 3) { return Err(DecodeProtocol) }
+    Ok(())
+}
+fn decode_codec_failure(h []u8, output int) -> CompressError {
+    match decode_get(h, 4, 4) {
+        1 => CompressError.invalid("worker rejected compressed stream")
+        2 => CompressError.eof()
+        3 => {
+            ro k = match decode_get(h, 16, 4) { 1 => Crc32, 2 => Adler32, _ => Isize }
+            CompressError.checksum_err(k, decode_get(h, 20, 4) as u32, decode_get(h, 24, 4) as u32)
+        }
+        4 => CompressError.bad_header("worker rejected header")
+        5 => CompressError.bomb(output)
+        6 => CompressError.unsupported("worker codec unavailable or method unsupported")
+        7 => CompressError.trailing()
+        _ => CompressError { kind: Other("worker codec failure"), offset: None }
+    }
+}
+/// An open decode session: the worker process is spawned, pinned, guarded and
+/// has acknowledged the NCD2 request header; compressed input is streamed via
+/// `feed` and the result is collected by `finish`. Consume-owned: if the
+/// session leaves the scope WITHOUT `finish` (forgotten, or unwound by a
+/// failure), `@cleanup` hard-kills the worker and reaps it within a 1000ms
+/// budget — no path leaves a live child behind.
+///
+/// The session stores only a BORROWED raw view (`int`) of the caller's
+/// DecodeCancel token: the token itself stays with the caller (whose scope
+/// must outlive the session) and remains usable for `worker_reaped()` etc.
+export type DecodeSession consume value priv {
+    consume child Child
+    consume tx ChildStdin
+    consume rx ChildStdout
+    consume guard DecodeGuard
+    cancel_h int
+    deadline_millis int
+    limits DecodeLimits
+    mut fed int
+}
+
+/// Raw-handle variant of decode_interrupt: the session holds a borrowed int
+/// view of the caller's cancel token (same lifetime contract as
+/// DecodeCancel.raw_handle).
+fn decode_interrupt_raw(h int, deadline_millis int) -> Option[OwnedDecodeError] {
+    if compress_decode_cancelled(h as CDecodeHandle) != 0 { Some(DecodeCancelled) }
+    else if compress_decode_clock_ms() >= deadline_millis { Some(DecodeTimedOut) }
+    else { None }
+}
+
+/// Accept phase: absolute path + cap validation, pin sha256 + verify, spawn,
+/// native guard (BEFORE any compressed byte is transmitted), NCD2 request
+/// header, NCA1 acknowledgement. Refusals (DecodeConfiguration /
+/// DecodeIntegrity / DecodeTimedOut / DecodeCancelled / DecodeResource /
+/// DecodeIo / DecodeProtocol) all happen before any input is accepted.
+export fn decode_begin(worker DecodeWorker, codec DecodeCodec, limits DecodeLimits,
+                       deadline DecodeDeadline, cancel DecodeCancel) Proc -> Result[DecodeSession, OwnedDecodeError] {
+    if !decode_absolute(worker.executable) ||
+       limits.encoded <= 0 || limits.encoded > DECODE_INPUT_MAX ||
+       limits.output <= 0 || limits.output > DECODE_OUTPUT_MAX ||
+       limits.memory <= 0 || limits.memory > DECODE_MEMORY_MAX {
+        return Err(DecodeConfiguration)
+    }
+    match decode_interrupt(cancel, deadline) { Some(e) => return Err(e), None => () }
+    ro remaining = deadline.millis - compress_decode_clock_ms()
+    if remaining <= 0 { return Err(DecodeTimedOut) }
+    if remaining > 86400000 { return Err(DecodeConfiguration) }
+    ro cpu = (remaining + 999) / 1000
+    ro path = worker.executable.bytes()
+    ro ph = unsafe { compress_decode_pin(path.ptr(), path.len()) }
+    if (ph as int) == 0 { return Err(DecodeIntegrity) }
+    consume pin = DecodePin { handle: ph }
+    decode_verify(pin, worker.sha256, cancel, deadline)?
+    match decode_interrupt(cancel, deadline) { Some(e) => return Err(e), None => () }
+    consume child = decode_launch(worker)?
+    ro gh = compress_decode_guard_new(child.pid(), limits.memory, cpu, deadline.millis, cancel.handle)
+    if (gh as int) == 0 {
+        child.kill(Signal.Kill)
+        match child.wait_timeout(1000.to_millis()) {
+            Ok(Some(_)) => {
+                compress_decode_mark_reaped(cancel.handle)
+                ()
+            }
+            _ => ()
+        }
+        return Err(DecodeResource)
+    }
+    consume guard = DecodeGuard { handle: gh }
+    // On a refusal below, `child`/`guard` auto-cleanup: the worker is killed
+    // and the guard freed; no compressed input was ever written.
+    consume tx = match child.take_stdin() { Some(consume s) => s, None => return Err(DecodeProtocol) }
+    consume rx = match child.take_stdout() { Some(consume s) => s, None => return Err(DecodeProtocol) }
+    ro c = match codec { DecodeGzip => 1, DecodeDeflate => 2, DecodeBrotli => 3, DecodeZlib => 4 }
+    ro request = decode_request(c, limits.encoded, limits.output, limits.memory, cpu)
+    match tx.write(request) { Ok(n) => { if n != request.len() { return Err(DecodeIo) } }, Err(_) => return Err(DecodeIo) }
+    ro ack = decode_read_exact(rx, 8)?
+    if !decode_magic(ack, "NCA1") { return Err(DecodeProtocol) }
+    if decode_get(ack, 4, 4) != 0 { return Err(DecodeResource) }
+    Ok(DecodeSession {
+        child: decode_move_child(child),
+        tx: decode_move_stdin(tx),
+        rx: decode_move_stdout(rx),
+        guard: decode_move_guard(guard),
+        cancel_h: cancel.raw_handle(), deadline_millis: deadline.millis,
+        limits, fed: 0
+    })
+}
+
+// [toolchain 0.1.7 workaround] Punned consume-field init in a record literal
+// (`DecodeSession { child, tx, ... }`) does NOT disarm the locals' auto-cleanup:
+// at scope exit Child's cleanup killed the worker and the pipes closed. Moving
+// each resource through an identity fn with a consume parameter consumes the
+// binding via the (well-supported) call path instead.
+fn decode_move_child(consume c Child) Child => c
+fn decode_move_stdin(consume s ChildStdin) ChildStdin => s
+fn decode_move_stdout(consume s ChildStdout) ChildStdout => s
+fn decode_move_guard(consume g DecodeGuard) DecodeGuard => g
+
+fn decode_session_write(mut tx ChildStdin, part []u8) Proc -> Result[int, IoError] => tx.write(part)
+
+/// Stream one chunk of compressed input into the worker's stdin. Chunks over
+/// 65536 bytes are split (same write pattern as the former decode_exchange).
+/// On EVERY feed the cumulative accepted encoded total is checked against
+/// limits.encoded — exceeding it is DecodeInputLimit IN the stream, before
+/// finish; cancel/deadline are checked before the write; a dead worker
+/// surfaces as DecodeIo.
+export fn DecodeSession mut @feed(chunk []u8) Proc -> Result[(), OwnedDecodeError] {
+    match decode_interrupt_raw(@cancel_h, @deadline_millis) { Some(e) => return Err(e), None => () }
+    if chunk.len() > @limits.encoded - @fed { return Err(DecodeInputLimit) }
+    // Worker promises no stdout while receiving input; watchdog death
+    // unblocks even a peer violating it. Writes are chunked.
+    mut at = 0
+    while at < chunk.len() {
+        ro part = chunk[at..(at + (chunk.len() - at).min(65536))]
+        match decode_session_write(@tx, part) { Ok(n) => { if n != part.len() { return Err(DecodeIo) } }, Err(_) => return Err(DecodeIo) }
+        at += part.len()
+    }
+    @fed += chunk.len()
+    Ok(())
+}
+
+// Close stdin (end of NCD2 input) -> NCE1 entered -> 32-byte outcome ->
+// payload -> exact EOF. Same framing honesty as the former decode_exchange:
+// no partial output is produced on any failure path.
+fn decode_collect(mut rx ChildStdout, output int, cancel_h int) Proc -> Result[[]u8, OwnedDecodeError] {
+    ro entered = decode_read_exact(rx, 8)?
+    if !decode_magic(entered, "NCE1") || decode_get(entered, 4, 4) != 0 { return Err(DecodeProtocol) }
+    compress_decode_mark_entered(cancel_h as CDecodeHandle)
+    ro h = decode_read_exact(rx, 32)?
+    decode_parse(h, output)?
+    ro bytes = decode_read_exact(rx, decode_get(h, 8, 8))?
+    mut eof = []u8.new()
+    eof.resize(1, 0 as u8)
+    ro n = match rx.read(eof) { Ok(n) => n, Err(_) => return Err(DecodeIo) }
+    if n != 0 { return Err(DecodeProtocol) }
+    if decode_get(h, 4, 4) != 0 { return Err(DecodeFailure(decode_codec_failure(h, output))) }
+    Ok(bytes)
+}
+
+/// Finalize: close stdin, collect the framed outcome, kill on error, reap
+/// within 1000ms, commit the deadline/cancel guard (reason 1 → DecodeCancelled,
+/// 2 → DecodeTimedOut — both take priority over the collected result), and let
+/// the exit status decide an otherwise valid Ok. Consumes the session: the
+/// @cleanup kill path is disarmed exactly here.
+export fn DecodeSession consume @finish() Proc -> Result[[]u8, OwnedDecodeError] {
+    consume tx = @tx
+    tx.close()
+    consume rx = @rx
+    consume guard = @guard
+    consume child = @child
+    ro cancel_h = @cancel_h
+    ro output = @limits.output
+    ro result = decode_collect(rx, output, cancel_h)
+    if match result { Err(_) => true, Ok(_) => false } { child.kill(Signal.Kill) }
+    // The extern returns C `void`; in a match arm its call would be assigned a
+    // unit value the 0.1.6 codegen cannot emit — statement form inside a block.
+    mut status Option[ExitStatus] = None
+    match child.wait_timeout(1000.to_millis()) {
+        Ok(Some(s)) => {
+            compress_decode_mark_reaped(cancel_h as CDecodeHandle)
+            status = Some(s)
+            ()
+        }
+        _ => { status = None }
+    }
+    ro interrupted = compress_decode_guard_commit(guard.handle)
+    if interrupted == 1 { return Err(DecodeCancelled) }
+    if interrupted == 2 { return Err(DecodeTimedOut) }
+    ro st = match status { Some(s) => s, None => return Err(DecodeCleanup) }
+    // Preserve typed codec/protocol errors; exit is decisive for an otherwise valid result.
+    match result {
+        Err(e) => Err(e)
+        Ok(bytes) => if st.success() { Ok(bytes) } else { Err(DecodeWorkerExit(st.code())) }
+    }
+}
+
+/// Session abandoned without `finish` (forgotten or unwound by a failure):
+/// hard kill (no grace) and a 1000ms reap budget. The tx/rx/guard fields then
+/// drop with their own cleanup (pipes closed, guard handle freed).
+export fn DecodeSession consume @cleanup(_outcome ScopeOutcome) {
+    consume child = @child
+    child.kill(Signal.Kill)
+    match child.wait_timeout(1000.to_millis()) {
+        Ok(Some(_)) => {
+            compress_decode_mark_reaped(@cancel_h as CDecodeHandle)
+            ()
+        }
+        _ => ()
+    }
+}
+
+/// Production alternative: full codec algorithms run ONLY in the configured
+/// owned process, never on a supposedly interruptible decoder thread. The native
+/// guard installs OS resource bounds BEFORE any compressed input is transmitted.
+/// Deadline/cancel kills the owned job/group and unblocks stdin/stdout. A success
+/// requires a complete framed result, exact EOF, zero child exit, reaping, and an
+/// atomic deadline/cancel commit. No partial output escapes on any failure.
+///
+/// Thin wrapper over the incremental session API (decode_begin → feed → finish).
+/// The whole-input size check stays HERE, before begin: an oversize input is
+/// refused with DecodeInputLimit without spawning anything (pid == 0).
+///
+/// Cleanup uses hard kill (no grace) and a 1000ms reap budget. OS kill/scheduler
+/// latency is not a real-time guarantee; a kernel that cannot reap is not claimed
+/// to be recoverable in bounded time. Linux requires a trusted immutable worker
+/// deployment directory (Proc.start does not support fexecve). macOS is refused.
+export fn decode_owned(worker DecodeWorker, codec DecodeCodec, data []u8,
+                       limits DecodeLimits, deadline DecodeDeadline, cancel DecodeCancel) Proc -> Result[[]u8, OwnedDecodeError] {
+    if !decode_absolute(worker.executable) ||
+       limits.encoded <= 0 || limits.encoded > DECODE_INPUT_MAX ||
+       limits.output <= 0 || limits.output > DECODE_OUTPUT_MAX ||
+       limits.memory <= 0 || limits.memory > DECODE_MEMORY_MAX {
+        return Err(DecodeConfiguration)
+    }
+    if data.len() > limits.encoded { return Err(DecodeInputLimit) }
+    consume session = decode_begin(worker, codec, limits, deadline, cancel)?
+    session.feed(data)?
+    session.finish()
+}

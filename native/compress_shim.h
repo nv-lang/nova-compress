@@ -57,4 +57,6 @@ intptr_t compress_brotli_dec_error(intptr_t h);
 /* Destroy the decoder + free all internal buffers. Idempotent-safe on 0. */
 void compress_brotli_dec_free(intptr_t h);
 
+#include "decode_process.h"
+
 #endif /* NOVA_COMPRESS_SHIM_H */
