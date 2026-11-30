@@ -381,7 +381,7 @@ export fn DecodeSession consume @finish() Proc -> Result[[]u8, OwnedDecodeError]
 /// Session abandoned without `finish` (forgotten or unwound by a failure):
 /// hard kill (no grace) and a 1000ms reap budget. The tx/rx/guard fields then
 /// drop with their own cleanup (pipes closed, guard handle freed).
-export fn DecodeSession consume @cleanup(_outcome ScopeOutcome) {
+export fn DecodeSession consume @cleanup(_outcome ScopeOutcome) Proc {
     consume child = @child
     child.kill(Signal.Kill)
     match child.wait_timeout(1000.to_millis()) {
