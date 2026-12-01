@@ -118,7 +118,13 @@ jobs:
 
       # Resolution goes through the lock and the manifests, with no override in
       # sight — the combination a user actually gets.
-      - name: nova test src
+      #
+      # Explicit file list, NOT `nova test src`: the test runner executes any
+      # file with a top-level `fn main` (src/worker/main.nv exits 71 without a
+      # protocol peer → RUN-FAIL), and the neg/ fixtures need --full. The owned
+      # decode tests need the separately built worker via COMPRESS_WORKER_EXE
+      # (Linux pin refuses group/other-writable files → chmod 755).
+      - name: nova test (gate files)
         working-directory: pkg
         env:
           NOVA_RT_DIR: ${{ github.workspace }}/nova/compiler-codegen/nova_rt
@@ -126,7 +132,15 @@ jobs:
           NOVA_STD_PATH: ${{ github.workspace }}/nova/std/src
         run: |
           test ! -f nova.override.toml || { echo "::error::nova.override.toml reached CI — it must stay gitignored"; exit 1; }
-          "${GITHUB_WORKSPACE}/nova/nova-cli/target/release/nova" test src
+          NOVA="${GITHUB_WORKSPACE}/nova/nova-cli/target/release/nova"
+          "$NOVA" build src/worker/main.nv --mode release -o target/decode-worker
+          chmod 755 target/decode-worker
+          export COMPRESS_WORKER_EXE="$GITHUB_WORKSPACE/pkg/target/decode-worker"
+          "$NOVA" test \
+            src/brotli_test.nv src/checksum_test.nv src/d333_compress_codec_test.nv \
+            src/d334_bomb_cap_test.nv src/d335_streaming_coder_test.nv src/d336_checksum_test.nv \
+            src/d337_brotli_ffi_test.nv src/d338_owned_decode_test.nv \
+            --jobs 1 --timeout 300 -v
 
       # strict-effects is a separate judgment: `nova test` compiles with the
       # flag off, so an undeclared transitive effect (E_UNDECLARED_TRANSITIVE_EFFECT)
