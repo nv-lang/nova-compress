@@ -24,7 +24,7 @@ fn decode_get(b []u8, at int, width int) -> int {
 }
 fn decode_magic(b []u8, text str) -> bool => b.len() >= 4 && b[0..4] == text.bytes()
 fn decode_request(codec int, encoded int, output int, memory int, cpu int) -> []u8 {
-    mut b = "NCD2".bytes()
+    mut b = "NCD2".bytes().clone()
     decode_put(b, codec, 4)
     decode_put(b, encoded, 8)
     decode_put(b, output, 8)
@@ -34,12 +34,12 @@ fn decode_request(codec int, encoded int, output int, memory int, cpu int) -> []
     b
 }
 fn decode_ack(magic str, code int) -> []u8 {
-    mut b = magic.bytes()
+    mut b = magic.bytes().clone()
     decode_put(b, code, 4)
     b
 }
 fn decode_outcome(code int, length int, ck int, expected int, got int) -> []u8 {
-    mut b = "NCR1".bytes()
+    mut b = "NCR1".bytes().clone()
     decode_put(b, code, 4)
     decode_put(b, length, 8)
     decode_put(b, ck, 4)
