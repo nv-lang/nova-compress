@@ -147,12 +147,12 @@ fn decode_command(worker DecodeWorker) -> Command {
 // fiber-арена (воркер одноволоконный): уменьшает VA-резерв, который обязан
 // поместиться в RLIMIT_AS = memory + 4 ГиБ (см. native/decode_process.c).
 // Windows-вариант — no-op (win-арена эти ручки не читает).
-#cfg(target_os = "linux")
+#cfg(os.linux)
 fn decode_worker_arena_env(mut cmd Command) -> Command =>
     cmd.env("NOVA_FIBER_STACK", "512KB").env("NOVA_FIBERS_PER_WORKER", "64")
        .env("GC_NPROCS", "1")
 
-#cfg(!target_os = "linux")
+#cfg(!os.linux)
 fn decode_worker_arena_env(mut cmd Command) -> Command => cmd
 fn decode_launch(worker DecodeWorker) Proc -> Result[Child, OwnedDecodeError] {
     match decode_command(worker).start() {
