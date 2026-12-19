@@ -354,6 +354,7 @@ export fn DecodeSession consume @finish() Proc -> Result[[]u8, OwnedDecodeError]
     consume child = @child
     ro cancel_h = @cancel_h
     ro output = @limits.output
+    consume @
     ro result = decode_collect(rx, output, cancel_h)
     if match result { Err(_) => true, Ok(_) => false } { child.kill(Signal.Kill) }
     // The extern returns C `void`; in a match arm its call would be assigned a
@@ -379,10 +380,13 @@ export fn DecodeSession consume @finish() Proc -> Result[[]u8, OwnedDecodeError]
 }
 
 /// Session abandoned without `finish` (forgotten or unwound by a failure):
-/// hard kill (no grace) and a 1000ms reap budget. The tx/rx/guard fields then
-/// drop with their own cleanup (pipes closed, guard handle freed).
+/// close both pipes before killing the worker and waiting up to 1000ms.
+/// Keep the guard alive through the reap attempt.
 export fn DecodeSession consume @cleanup(_outcome ScopeOutcome) Proc {
+    consume guard = @guard
     consume child = @child
+    @tx.close()
+    @rx.close()
     child.kill(Signal.Kill)
     match child.wait_timeout(1000.to_millis()) {
         Ok(Some(_)) => {
