@@ -105,7 +105,7 @@ fn gzip_flood(max_output int, consumed int, produced int) -> bool =>
 /// bomb-cap (общий across членов). CRC-32 И ISIZE(mod 2^32) верифицируются;
 /// несовпадение → Checksum. MULTI-MEMBER: конкатенированные члены склеиваются;
 /// мусор после последнего валидного члена игнорируется.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn gzip_decode(data []u8, max_output int) -> Result[[]u8, CompressError] {
     mut out = []u8.new()
     mut pos = 0
@@ -184,7 +184,7 @@ export fn gzip_decode(data []u8, max_output int) -> Result[[]u8, CompressError] 
 /// (Q6). Контракт feed/read/finish; `finish` верифицирует CRC-32 + ISIZE(mod 2^32).
 /// V1 — single-member (multi-member streaming = followup; one-shot `gzip_decode`
 /// склеивает члены).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type GzipReader value {
     mut inner Inflater
     mut header_buf []u8
@@ -196,7 +196,7 @@ export type GzipReader value {
     mut tpos int
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn GzipReader.new(max_output int) -> GzipReader {
     mut init_header_buf []u8 = []u8.new()
     init_header_buf.cap(16)
@@ -212,7 +212,7 @@ export fn GzipReader.new(max_output int) -> GzipReader {
     }
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn GzipReader mut @feed(chunk []u8) -> Result[(), CompressError] {
     if @header_done {
         return @inner.feed(chunk)
@@ -230,7 +230,7 @@ export fn GzipReader mut @feed(chunk []u8) -> Result[(), CompressError] {
     }
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn GzipReader mut @read(max_emit int) -> Result[[]u8, CompressError] {
     ro me = if max_emit < 0 { 0 } else { max_emit }
     if @tpos < @tail.len() {
@@ -251,10 +251,10 @@ export fn GzipReader mut @read(max_emit int) -> Result[[]u8, CompressError] {
     Ok(c)
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn GzipReader @is_done() -> bool => @inner.is_done() && @tpos >= @tail.len()
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn GzipReader mut @finish() -> Result[(), CompressError] {
     if !@header_done {
         return Err(CompressError.eof())
@@ -320,7 +320,7 @@ fn gzip_header_bytes() -> []u8 {
 
 /// gzip-компрессия (RFC 1952): header + DEFLATE + CRC-32 + ISIZE (little-endian).
 /// Выход читается `gzip_decode` (round-trip) и системным `gzip -d`.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn gzip_encode(data []u8, level CompressLevel) -> Result[[]u8, CompressError] {
     ro body = deflate(data, level)?
     mut out []u8 = []u8.new()
@@ -347,7 +347,7 @@ export fn gzip_encode(data []u8, level CompressLevel) -> Result[[]u8, CompressEr
 
 /// gzip-стрим-энкодер: header + CRC-32/ISIZE-trailer поверх Deflater. value
 /// (НЕ consume). `feed`/`flush` (SYNC-FLUSH)/`finish` (дописывает CRC-32 + ISIZE).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type GzipWriter value {
     mut inner Deflater
     mut crc u32
@@ -356,7 +356,7 @@ export type GzipWriter value {
     mut finished bool
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn GzipWriter.new(level CompressLevel) -> GzipWriter =>
     {
         inner: Deflater.new(level),
@@ -366,7 +366,7 @@ export fn GzipWriter.new(level CompressLevel) -> GzipWriter =>
         finished: false,
     }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn GzipWriter mut @feed(chunk []u8) -> Result[[]u8, CompressError] {
     mut out []u8 = []u8.new()
     out.cap(chunk.len())
@@ -380,7 +380,7 @@ export fn GzipWriter mut @feed(chunk []u8) -> Result[[]u8, CompressError] {
     Ok(out)
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn GzipWriter mut @flush() -> Result[[]u8, CompressError] {
     mut out []u8 = []u8.new()
     out.cap(16)
@@ -392,7 +392,7 @@ export fn GzipWriter mut @flush() -> Result[[]u8, CompressError] {
     Ok(out)
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn GzipWriter mut @finish() -> Result[[]u8, CompressError] {
     mut out []u8 = []u8.new()
     out.cap(16)

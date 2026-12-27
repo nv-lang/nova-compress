@@ -20,7 +20,7 @@ module compress
 /// `kind` — OPEN `ErrorKind` (у потребителя wildcard-арм обязателен).
 /// `offset` — байт-позиция во входном буфере (диагностика); `None` для
 /// framing/checksum-ошибок, где точная позиция не значима.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type CompressError value {
     ro kind ErrorKind
     ro offset Option[int]
@@ -36,7 +36,7 @@ export type CompressError value {
 /// - `UnsupportedMethod(str)` — CM≠8; FDICT=1 (preset-dict V1); brotli без C-фичи.
 /// - `TrailingData` — мусор после валидного потока (strict-режим raw/zlib).
 /// - `Other(str)` — OPEN → wildcard обязателен.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type ErrorKind enum
     | InvalidData(str)
     | UnexpectedEof
@@ -48,7 +48,7 @@ export type ErrorKind enum
     | Other(str)
 
 /// Какая контрольная сумма не сошлась.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type ChecksumKind enum
     | Crc32
     | Adler32
@@ -60,7 +60,7 @@ export type ChecksumKind enum
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Человекочитаемое описание ошибки (без trailing newline).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn CompressError @to_str() -> str {
     match @kind {
         InvalidData(msg)     => "invalid compressed data: ${msg}"
@@ -79,7 +79,7 @@ export fn CompressError @to_str() -> str {
 /// caller's `max_output` cap, D334). Lets a consumer distinguish the DoS-guard
 /// trip from genuine corruption WITHOUT importing the OPEN `ErrorKind` variants
 /// (whose `Other`/etc. names would collide with a co-present error enum).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn CompressError @is_bomb() -> bool =>
     match @kind { Bomb(_) => true, _ => false }
 

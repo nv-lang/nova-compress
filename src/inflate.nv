@@ -41,7 +41,7 @@ fn window_size() -> int => 32768
 /// выход тянется порциями (`read(max_emit)`). LZ77-окно 32 KiB, частичный
 /// Хаффман-стейт и bit-leftover сохраняются между вызовами. `max_output` = 0 —
 /// без лимита (caller-trust low-level; Plan 178 всегда передаёт реальный cap).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type Inflater {
     mut input []u8          // буферизованный сжатый вход (consumed-префикс дропается)
     mut bitpos int          // абсолютная бит-позиция в `input`
@@ -79,7 +79,7 @@ export type Inflater {
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Создать DEFLATE-декодер с bomb-cap `max_output` (0 = без лимита).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn Inflater.new(max_output int) -> Inflater =>
     Inflater.new_at(max_output, 0)
 
@@ -120,7 +120,7 @@ fn Inflater.new_at(max_output int, already int) -> Inflater {
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Подать сжатый вход (буферизуется). Выход тянется через read().
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn Inflater mut @feed(chunk []u8) -> Result[(), CompressError] {
     if @state == st_error() {
         return Err(CompressError.invalid("inflater in error state"))
@@ -138,7 +138,7 @@ export fn Inflater mut @feed(chunk []u8) -> Result[(), CompressError] {
 /// (Форма `Result[[]u8,_]` + `is_done()` вместо `Result[Option[[]u8],_]` —
 /// обход текущего codegen-ограничения по `Option[[]u8]`; семантика D335
 /// сохранена: EOF отличается от need-more через `is_done()`.)
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn Inflater mut @read(max_emit int) -> Result[[]u8, CompressError] {
     if @state == st_error() {
         return Err(CompressError.invalid("inflater in error state"))
@@ -161,7 +161,7 @@ export fn Inflater mut @read(max_emit int) -> Result[[]u8, CompressError] {
 /// Сигнал «вход кончился»: пампит до конца, валидирует завершённость.
 /// Незавершённый битстрим (нет BFINAL) → UnexpectedEof; мусор после BFINAL
 /// (raw strict) → TrailingData. Остаток выхода тянется последующими read().
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn Inflater mut @finish() -> Result[(), CompressError] {
     @input_done = true
     @pump(max_int())?
@@ -176,11 +176,11 @@ export fn Inflater mut @finish() -> Result[(), CompressError] {
 }
 
 /// True если встречен BFINAL и блок завершён.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn Inflater @is_done() -> bool => @state == st_done()
 
 /// Всего раскодировано байт (диагностика bomb-cap).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn Inflater @bytes_written() -> int => @total_out
 
 
@@ -705,7 +705,7 @@ fn Inflater mut @step_huffman() -> Result[bool, CompressError] {
 /// Raw DEFLATE (RFC 1951): голый битстрим без фрейма/чексуммы. `max_output` —
 /// bomb-cap (выход > лимита → CompressError{Bomb}). 0 = без лимита. Trailing-data
 /// после BFINAL → TrailingData (strict).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn inflate(data []u8, max_output int) -> Result[[]u8, CompressError] {
     mut inf = Inflater.new(max_output)
     inf.feed(data)?

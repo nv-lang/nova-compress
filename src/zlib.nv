@@ -17,7 +17,7 @@ import std.checksums.adler32.{adler32, adler32_init, adler32_update, adler32_fin
 
 /// zlib (RFC 1950): CMF/FLG-заголовок + DEFLATE + Adler-32-trailer. `max_output` —
 /// bomb-cap. Adler-32 верифицируется; несовпадение → Checksum{Adler32,exp,got}.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn zlib_decode(data []u8, max_output int) -> Result[[]u8, CompressError] {
     if data.len() < 2 {
         return Err(CompressError.bad_header("zlib: header too short"))
@@ -77,7 +77,7 @@ export fn zlib_decode(data []u8, max_output int) -> Result[[]u8, CompressError] 
 /// zlib-стрим-декодер: Adler-32-trailer-верификация поверх Inflater. НЕ consume
 /// (Q6). Контракт feed/read/finish; `finish` верифицирует Adler-32. `read`
 /// возвращает пустой срез когда нечего отдать (см. `Inflater.read` + `is_done`).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type ZlibReader value {
     mut inner Inflater
     mut header_buf []u8
@@ -88,7 +88,7 @@ export type ZlibReader value {
     mut tpos int
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ZlibReader.new(max_output int) -> ZlibReader {
     mut init_header_buf []u8 = []u8.new()
     init_header_buf.cap(2)
@@ -103,7 +103,7 @@ export fn ZlibReader.new(max_output int) -> ZlibReader {
     }
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ZlibReader mut @feed(chunk []u8) -> Result[(), CompressError] {
     if @header_done {
         return @inner.feed(chunk)
@@ -133,7 +133,7 @@ export fn ZlibReader mut @feed(chunk []u8) -> Result[(), CompressError] {
     Ok(())
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ZlibReader mut @read(max_emit int) -> Result[[]u8, CompressError] {
     ro me = if max_emit < 0 { 0 } else { max_emit }
     // Сначала отдаём остаток, слитый в finish()
@@ -154,10 +154,10 @@ export fn ZlibReader mut @read(max_emit int) -> Result[[]u8, CompressError] {
     Ok(c)
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ZlibReader @is_done() -> bool => @inner.is_done() && @tpos >= @tail.len()
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ZlibReader mut @finish() -> Result[(), CompressError] {
     if !@header_done {
         return Err(CompressError.eof())
@@ -211,7 +211,7 @@ fn zlib_flg() -> int {
 
 /// zlib-компрессия (RFC 1950): CMF/FLG + DEFLATE + Adler-32-trailer (big-endian).
 /// Выход читается `zlib_decode` (round-trip) и системным zlib.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn zlib_encode(data []u8, level CompressLevel) -> Result[[]u8, CompressError] {
     ro body = deflate(data, level)?
     mut out []u8 = []u8.new()
@@ -234,7 +234,7 @@ export fn zlib_encode(data []u8, level CompressLevel) -> Result[[]u8, CompressEr
 
 /// zlib-стрим-энкодер: CMF/FLG-header + Adler-32-trailer поверх Deflater.
 /// value (НЕ consume). `feed`/`flush` (SYNC-FLUSH)/`finish` (дописывает Adler-32).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type ZlibWriter value {
     mut inner Deflater
     mut adler u32
@@ -242,7 +242,7 @@ export type ZlibWriter value {
     mut finished bool
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ZlibWriter.new(level CompressLevel) -> ZlibWriter =>
     {
         inner: Deflater.new(level),
@@ -259,7 +259,7 @@ fn zlib_header() -> []u8 {
     h
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ZlibWriter mut @feed(chunk []u8) -> Result[[]u8, CompressError] {
     mut out []u8 = []u8.new()
     out.cap(chunk.len())
@@ -272,7 +272,7 @@ export fn ZlibWriter mut @feed(chunk []u8) -> Result[[]u8, CompressError] {
     Ok(out)
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ZlibWriter mut @flush() -> Result[[]u8, CompressError] {
     mut out []u8 = []u8.new()
     out.cap(16)
@@ -284,7 +284,7 @@ export fn ZlibWriter mut @flush() -> Result[[]u8, CompressError] {
     Ok(out)
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn ZlibWriter mut @finish() -> Result[[]u8, CompressError] {
     mut out []u8 = []u8.new()
     out.cap(16)

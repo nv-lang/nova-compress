@@ -38,7 +38,7 @@ fn brotli_open() -> Option[CBrotliHandle] {
 }
 
 /// `UnsupportedMethod("brotli not built")` (Q11 — never a panic / link error).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn brotli_decode(data []u8, max_output int) -> Result[[]u8, CompressError] {
     ro dec = match brotli_open() {
         Some(d) => d

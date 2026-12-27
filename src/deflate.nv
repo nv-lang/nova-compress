@@ -24,7 +24,7 @@ module compress
 
 /// Уровень компрессии. Raw 0..11; интерпретация PER-CODEC (deflate 0..9,
 /// brotli 0..11). `best()` — сентинел, резолвится per-codec (deflate→9).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type CompressLevel value { priv n u8 }
 
 // Сентинел «лучший для кодека» (резолвится при вызове кодека).
@@ -36,24 +36,24 @@ fn cl_best_sentinel() -> int => 255
 fn CompressLevel @raw() -> int => @n as int
 
 /// Быстрейший режим (level 1) — fixed-Huffman + greedy-LZ77.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn CompressLevel.fastest() -> CompressLevel => { n: 1 }
 
 /// Дефолтный баланс (level 6) — fixed-Huffman + greedy-LZ77.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn CompressLevel.default() -> CompressLevel => { n: 6 }
 
 /// Максимальное сжатие — СЕНТИНЕЛ (резолвится per-codec: deflate→9, brotli→11).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn CompressLevel.best() -> CompressLevel => { n: 255 }
 
 /// Без сжатия (level 0) — stored-блоки.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn CompressLevel.none() -> CompressLevel => { n: 0 }
 
 /// Явный уровень 0..11. `n > 11` → InvalidData. Per-codec range-валидация — НА
 /// ВЫЗОВЕ кодека (deflate(level 10..11) → InvalidData).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn CompressLevel.new(n u8) -> Result[CompressLevel, CompressError] {
     if (n as int) > 11 {
         return Err(CompressError.invalid("compression level must be 0..11"))
@@ -822,7 +822,7 @@ fn lz77_tokens(data []u8, lazy bool, max_chain int) -> []Tok {
 /// Raw DEFLATE-компрессия (RFC 1951): голый битстрим без фрейма/чексуммы.
 /// `level` — режим (0=stored, 1..6=fixed+greedy, 7..9=dynamic+lazy; best→9).
 /// `inflate(deflate(x, level)) == x` для любого валидного `x`/`level`.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn deflate(data []u8, level CompressLevel) -> Result[[]u8, CompressError] {
     ro lvl = resolve_deflate_level(level)?
     mut enc = DeflateEnc.new()
@@ -841,7 +841,7 @@ export fn deflate(data []u8, level CompressLevel) -> Result[[]u8, CompressError]
 /// (decodable-префикс); `finish` — финальный блок (+ padding). value-машина
 /// (НЕ consume): нет внешнего ресурса. V1 — self-contained блоки на flush
 /// (cross-block matches = followup §11).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export type Deflater value {
     mut enc DeflateEnc
     mut pending []u8
@@ -850,7 +850,7 @@ export type Deflater value {
     mut finished bool
 }
 
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn Deflater.new(level CompressLevel) -> Deflater {
     ro raw = level.raw()
     mut lv = 0
@@ -872,7 +872,7 @@ export fn Deflater.new(level CompressLevel) -> Deflater {
 }
 
 /// Подать вход (буферизуется). Отдаёт готовый сжатый выход (auto-flush ≥64 KiB).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn Deflater mut @feed(chunk []u8) -> Result[[]u8, CompressError] {
     if @bad {
         return Err(CompressError.invalid("deflate level must be 0..9 (10..11 are brotli-only)"))
@@ -891,7 +891,7 @@ export fn Deflater mut @feed(chunk []u8) -> Result[[]u8, CompressError] {
 
 /// SYNC-FLUSH: сжать буфер как non-final блок + sync-маркер (byte-align).
 /// Накопленный выход становится decodable-префиксом (D335: SSE/chunked).
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn Deflater mut @flush() -> Result[[]u8, CompressError] {
     if @bad {
         return Err(CompressError.invalid("deflate level must be 0..9 (10..11 are brotli-only)"))
@@ -906,7 +906,7 @@ export fn Deflater mut @flush() -> Result[[]u8, CompressError] {
 }
 
 /// Финализация: сжать остаток как FINAL-блок + padding. После finish поток полон.
-#stable(since = "0.1")
+#stable(since: "0.1")
 export fn Deflater mut @finish() -> Result[[]u8, CompressError] {
     if @bad {
         return Err(CompressError.invalid("deflate level must be 0..9 (10..11 are brotli-only)"))
