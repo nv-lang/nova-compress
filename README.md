@@ -28,6 +28,20 @@ following the native-module pattern nova-tls established for mbedTLS
 Rust. Public API is unchanged from `std.encoding.compress` — only the module
 path moved (`std.encoding.compress.*` -> `compress.*`).
 
+## Upgrading to 0.4.0
+
+Upgrade the compiler, standard library and runtime together to Oracle 0.1.20.
+Compress 0.4.0 uses D524 named attribute arguments (`name: value`). If you
+still use Oracle 0.1.19, pin Compress to 0.3.0.
+
+Update the Compress version requirement to 0.4 and regenerate your lockfile
+with `nova update`. Clear any Brotli archive under `native/brotli/lib/` in a
+reused checkout so Nova builds the vendored 1.2.1 decoder. Rebuild and deploy
+the decode worker with the new toolchain, then update its SHA-256 pin.
+
+The package gate checks out `refs/tags/oracle-v0.1.20` with its standard
+library and runtime. It requires the Nova repository owner to publish that tag.
+
 ## Usage
 
 ```nova
