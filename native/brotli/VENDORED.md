@@ -1,8 +1,12 @@
 # Vendored brotli (decoder-only)
 
-Upstream: https://github.com/google/brotli
-Version: v1.2.0 (tag), commit `028fb5a23661f123017c060daa546b55cf4bde29`
+Upstream release: https://github.com/google/brotli/releases/tag/v1.2.1
+Version: v1.2.1 (tag), commit `db24a98aed38a16de78cc05ca15cdd8dc2a0d92d`
 License: MIT (see `LICENSE`)
+
+The previous vendored files matched the v1.2.0 tag byte for byte. The
+files below now match v1.2.1 byte for byte, and the upstream license is
+identical across both tags.
 
 Only the decoder + shared common code is vendored — `c/enc/` (the encoder)
 is dropped entirely, this package never compresses brotli, only decodes it:

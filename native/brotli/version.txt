@@ -1,5 +1,5 @@
-google/brotli v1.2.0 (decoder only: common/ + dec/)
-commit 028fb5a23661f123017c060daa546b55cf4bde29 (tag v1.2.0)
+google/brotli v1.2.1 (decoder only: common/ + dec/)
+commit db24a98aed38a16de78cc05ca15cdd8dc2a0d92d (tag v1.2.1)
 vendored as SOURCE (Plan 205 followup, 2026-07-15) — built by the generic
 [ffi] vendor_src_dirs build-and-cache mechanism (see native/brotli/VENDORED.md),
 not shipped as a prebuilt .lib. Mirrors nova-tls's mbedTLS vendoring.

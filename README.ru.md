@@ -9,7 +9,7 @@
 (RFC 7932) **декодирование** через завендоренный C-декодер.
 
 Бэкенд для brotli: декодер [google/brotli](https://github.com/google/brotli),
-завендорен как ИСХОДНИК в `native/brotli/` (v1.2.0, только декодер —
+завендорен как ИСХОДНИК в `native/brotli/` (v1.2.1, только декодер —
 `dec/` + `common/`, кодировщик отброшен) и собирается тонкой C-прослойкой
 (`native/compress_shim.c`) — чистый C, для сборки этого пакета Rust/cargo не
 нужен. brotlidec собирает себя сам из завендоренных исходников при первом
@@ -91,7 +91,7 @@ nova-compress/
 ├── native/
 │   ├── compress_shim.c      libbrotlidec backend (compiled via [ffi] c_shims)
 │   ├── compress_shim.h       C-side prototypes (Nova <-> C ABI contract)
-│   └── brotli/                vendored brotli v1.2.0 SOURCE (decoder-only)
+│   └── brotli/                vendored brotli v1.2.1 SOURCE (decoder-only)
 │       ├── dec/                  upstream c/dec/*.{c,h}
 │       ├── common/                upstream c/common/*.{c,h} (minus dictionary.bin*)
 │       ├── include/brotli/         public decoder-facing headers

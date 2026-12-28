@@ -8,7 +8,7 @@ bomb-cap (D334) against decompression bombs, plus CRC-32/Adler-32 checksums,
 plus brotli (RFC 7932) **decode** over a vendored C decoder.
 
 Backend for brotli: [google/brotli](https://github.com/google/brotli)'s
-decoder, vendored as SOURCE at `native/brotli/` (v1.2.0, decoder-only —
+decoder, vendored as SOURCE at `native/brotli/` (v1.2.1, decoder-only —
 `dec/` + `common/`, the encoder is dropped) and compiled by a thin C shim
 (`native/compress_shim.c`) — pure C, no Rust/cargo required to build this
 package. brotlidec self-builds from the vendored source on first
@@ -85,7 +85,7 @@ nova-compress/
 ├── native/
 │   ├── compress_shim.c      libbrotlidec backend (compiled via [ffi] c_shims)
 │   ├── compress_shim.h       C-side prototypes (Nova <-> C ABI contract)
-│   └── brotli/                vendored brotli v1.2.0 SOURCE (decoder-only)
+│   └── brotli/                vendored brotli v1.2.1 SOURCE (decoder-only)
 │       ├── dec/                  upstream c/dec/*.{c,h}
 │       ├── common/                upstream c/common/*.{c,h} (minus dictionary.bin*)
 │       ├── include/brotli/         public decoder-facing headers
