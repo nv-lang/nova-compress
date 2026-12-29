@@ -39,8 +39,7 @@ with `nova update`. Clear any Brotli archive under `native/brotli/lib/` in a
 reused checkout so Nova builds the vendored 1.2.1 decoder. Rebuild and deploy
 the decode worker with the new toolchain, then update its SHA-256 pin.
 
-The package gate checks out `refs/tags/oracle-v0.1.20` with its standard
-library and runtime. It requires the Nova repository owner to publish that tag.
+The pre-release gate builds Oracle, its standard library and runtime from commit 7c33203f0. After the Oracle release, repeat the gate with the oracle-v0.1.20 tag.
 
 ## Usage
 
