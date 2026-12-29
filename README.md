@@ -30,6 +30,8 @@ path moved (`std.encoding.compress.*` -> `compress.*`).
 
 ## Upgrading to 0.4.0
 
+Version 0.4.1 imports standard library effects explicitly in the tests. The package API is unchanged.
+
 Upgrade the compiler, standard library and runtime together to Oracle 0.1.20.
 Compress 0.4.0 uses D524 named attribute arguments (`name: value`). If you
 still use Oracle 0.1.19, pin Compress to 0.3.0.
@@ -39,7 +41,7 @@ with `nova update`. Clear any Brotli archive under `native/brotli/lib/` in a
 reused checkout so Nova builds the vendored 1.2.1 decoder. Rebuild and deploy
 the decode worker with the new toolchain, then update its SHA-256 pin.
 
-The pre-release gate builds Oracle, its standard library and runtime from commit 7c33203f0. After the Oracle release, repeat the gate with the oracle-v0.1.20 tag.
+The pre-release gate builds Oracle, its standard library and runtime from commit 5db229992. After the Oracle release, repeat the gate with the oracle-v0.1.20 tag.
 
 ## Usage
 
