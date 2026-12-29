@@ -30,8 +30,8 @@
 
 module compress
 
-import std.os.{env as os_env, real_os}
-import std.os.proc.{real_proc}
+import std.os.{Os, env as os_env, real_os}
+import std.os.proc.{Proc, real_proc}
 import std.fs.{read as fs_read, real_fs, to_path}
 
 import std.crypto.sha256.{Sha256}
