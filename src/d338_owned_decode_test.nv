@@ -717,6 +717,35 @@ test "D338.I.8: begin+feed then scope exit WITHOUT finish → cleanup killed and
 }
 
 
+
+test "D338.I.8b: supervised deadline unwinds a live decode session and reaps its worker" {
+    with Os = real_os(), Fs = real_fs(), Proc = real_proc(), Time = d338_real_time() {
+        ro worker = d338_worker()
+        consume cancel = DecodeCancel.new()!!
+        mut timed_out = false
+        with Fail[TimeoutError] = |_e| {
+            timed_out = true
+            interrupt ()
+        } {
+            supervised(deadline: Monotonic.now() + 3000.to_millis()) {
+                consume session = (match decode_begin(worker, DecodeGzip, d338_limits(1024, 1 << 20),
+                                                     d338_deadline(30000), cancel) {
+                    Ok(consume started) => started
+                    Err(e) => panic("I.8b: expected a live session, got ${d338_err_name(e)}")
+                }) {
+                    assert(cancel.worker_pid() > 0)
+                    30000.to_millis().sleep()
+                    panic("I.8b: deadline did not interrupt the live session")
+                }
+            }
+        }
+        assert(timed_out)
+        assert(cancel.worker_pid() > 0)
+        assert(cancel.worker_reaped())
+    }
+}
+
+
 // ── I.9. неверный pin → DecodeIntegrity из decode_begin, ничего не запущено ──
 
 test "D338.I.9: session wrong pin → DecodeIntegrity from decode_begin, pid == 0" {

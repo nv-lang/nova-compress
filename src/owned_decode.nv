@@ -379,22 +379,22 @@ export fn DecodeSession consume @finish() Proc -> Result[[]u8, OwnedDecodeError]
     }
 }
 
-/// Session abandoned without `finish` (forgotten or unwound by a failure):
-/// close both pipes before killing the worker and waiting up to 1000ms.
-/// Keep the guard alive through the reap attempt.
+fn decode_reap_abandoned(consume child Child, consume guard DecodeGuard) Proc {
+    consume owned_child = child
+    consume owned_guard = guard
+    owned_child.kill(Signal.Kill)
+    // The guard exits first. Child cleanup waits for exit even when the scope
+    // is cancelled, whereas polling wait_timeout can stop making progress.
+    ()
+}
+
+/// Session abandoned without finish. Close both pipes before stopping the
+/// watchdog and releasing the child.
 export fn DecodeSession consume @cleanup(_outcome ScopeOutcome) Proc {
-    consume guard = @guard
-    consume child = @child
     @tx.close()
     @rx.close()
-    child.kill(Signal.Kill)
-    match child.wait_timeout(1000.to_millis()) {
-        Ok(Some(_)) => {
-            compress_decode_mark_reaped(@cancel_h as CDecodeHandle)
-            ()
-        }
-        _ => ()
-    }
+    decode_reap_abandoned(decode_move_child(@child), decode_move_guard(@guard))
+    compress_decode_mark_reaped(@cancel_h as CDecodeHandle)
 }
 
 /// Production alternative: full codec algorithms run ONLY in the configured

@@ -129,7 +129,7 @@ static void* watchdog(void* p)
     for (;;) {
         lock(&g->token->mu);
         int stop = g->stop, reason = reason_locked(g);
-        if (reason) kill_owned(g);
+        if (!stop && reason && !g->token->reaped) kill_owned(g);
         unlock(&g->token->mu);
         if (stop) break;
 #ifdef _WIN32
@@ -227,10 +227,13 @@ void compress_decode_guard_free(intptr_t h) {
     if (!g) return;
     lock(&g->token->mu);
     g->stop = 1;
-    if (!g->committed) kill_owned(g);
+    if (!g->committed && !g->token->reaped) kill_owned(g);
     unlock(&g->token->mu);
+    /* The join holds no mutex. After stop is published, the watchdog only
+     * has to finish its current iteration (at most one polling sleep). It
+     * does not wait for the worker process or for Nova cancellation. */
 #ifdef _WIN32
-    WaitForSingleObject(g->thread, INFINITE); /* thread does only bounded lock + OS kill + 2ms sleep */
+    WaitForSingleObject(g->thread, INFINITE);
     CloseHandle(g->thread);
     CloseHandle(g->job); CloseHandle(g->process);
 #else

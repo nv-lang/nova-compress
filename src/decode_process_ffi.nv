@@ -5,6 +5,8 @@ type CDecodeHandle(int)
 extern "C" fn compress_decode_clock_ms() -> int
 extern "C" fn compress_decode_cancel_new() -> CDecodeHandle
 extern "C" fn compress_decode_cancel_request(token CDecodeHandle) -> ()
+// Drops one owned reference. The token mutex does not wait for Nova work.
+#cancel_safe
 extern "C" fn compress_decode_cancel_free(token CDecodeHandle) -> ()
 extern "C" fn compress_decode_cancelled(token CDecodeHandle) -> int
 extern "C" fn compress_decode_entered(token CDecodeHandle) -> int
@@ -12,12 +14,18 @@ extern "C" fn compress_decode_reaped(token CDecodeHandle) -> int
 extern "C" fn compress_decode_pid(token CDecodeHandle) -> int
 extern "C" fn compress_decode_shift_deadline(token CDecodeHandle, ms int) -> ()
 extern "C" fn compress_decode_mark_entered(token CDecodeHandle) -> ()
+// Publishes a repeatable flag update under the token mutex.
+#cancel_safe
 extern "C" fn compress_decode_mark_reaped(token CDecodeHandle) -> ()
 extern "C" fn compress_decode_guard_new(pid int, memory int, cpu_seconds int, deadline_ms int, token CDecodeHandle) -> CDecodeHandle
 extern "C" fn compress_decode_guard_commit(guard CDecodeHandle) -> int
+// Signals the native watchdog to stop before joining it. The watchdog does not wait for Nova work.
+#cancel_safe
 extern "C" fn compress_decode_guard_free(guard CDecodeHandle) -> ()
 extern "C" fn compress_decode_pin(path *u8, len int) -> CDecodeHandle
 extern "C" fn compress_decode_pin_read(pin CDecodeHandle, out *mut u8, len int) -> int
+// Closes a private read-only stream. There is no output to flush.
+#cancel_safe
 extern "C" fn compress_decode_pin_free(pin CDecodeHandle) -> ()
 extern "C" fn compress_worker_io_init() -> int
 extern "C" fn compress_worker_read(out *mut u8, len int) -> int
